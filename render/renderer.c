@@ -171,7 +171,6 @@ static void kb_grow(uint32_t track)
     kbTracks = n;
 }
 
-static int lookaheadTicks = 500;
 static float pixelsPerTick;
 static int lastWindowTicks = -1;
 static int lastSweepEnd = -1;
@@ -184,6 +183,22 @@ int EnableGlow = 1;
 int EnableTransparency = 0;
 int stationarynotes = 0;
 int StationaryBars = 1;
+
+const char* glErrorString(GLenum err) 
+{
+    switch (err) 
+    {
+        case GL_NO_ERROR:                      return "GL_NO_ERROR";
+        case GL_INVALID_ENUM:                  return "GL_INVALID_ENUM";
+        case GL_INVALID_VALUE:                 return "GL_INVALID_VALUE";
+        case GL_INVALID_OPERATION:             return "GL_INVALID_OPERATION";
+        //case GL_STACK_OVERFLOW:                return "GL_STACK_OVERFLOW";
+        //case GL_STACK_UNDERFLOW:               return "GL_STACK_UNDERFLOW";
+        case GL_OUT_OF_MEMORY:                 return "GL_OUT_OF_MEMORY";
+        case GL_INVALID_FRAMEBUFFER_OPERATION: return "GL_INVALID_FRAMEBUFFER_OPERATION";
+        default:                               return "Unknown OpenGL Error";
+    }
+}
 
 static void bind_vertex_attribs(GLuint array, GLuint buffer)
 {
@@ -211,12 +226,13 @@ static void scatter_init(void)
 {
     GLint maxFragImages = 0;
     glGetIntegerv(GL_MAX_FRAGMENT_IMAGE_UNIFORMS, &maxFragImages);
-    glGetIntegerv(GL_MAX_TEXTURE_BUFFER_SIZE, &maxNoteTexels);
     if (maxFragImages < 1)
     {
         fprintf(stderr, "no image units in the fragment stage, an OpenGL 4.2 driver always has them\n");
         exit(1);
     }
+    glGetIntegerv(GL_MAX_TEXTURE_BUFFER_SIZE, &maxNoteTexels);
+    printf("your gpu can support up to %d texels\n", maxNoteTexels);
     patchShader = build_shader(PatchVertSrc, PatchFragSrc, 0);
     glUseProgram(patchShader);
     glUniform1i(glGetUniformLocation(patchShader, "uNotes"), 0); // image unit 0
@@ -269,15 +285,20 @@ static void ring_reset(void)
 // buffer starts empty. returns 0, and changes nothing, when there is no memory for it
 static int pool_resize(int newPages, int keep)
 {
-    if ((int64_t)newPages * PAGE_NOTES * 3 > maxNoteTexels) // a note is 3 texels of the image, more would not be reachable
+    if ((int64_t)(newPages * PAGE_NOTES * 3) > maxNoteTexels) // a note is 3 texels of the image, more would not be reachable
+    {
+        printf("resize attempt exceeded more than MaxNoteTexels! (%d) attempted resize to %ld", maxNoteTexels, (int64_t)(newPages * PAGE_NOTES * 3));
         return 0;
+    }
     GLuint newBuffer;
     glGenBuffers(1, &newBuffer);
     glBindBuffer(GL_ARRAY_BUFFER, newBuffer);
     while (glGetError() != GL_NO_ERROR) {}
     glBufferStorage(GL_ARRAY_BUFFER, (GLsizeiptr)newPages * PAGE_NOTES * sizeof(RenderNote), NULL, GL_DYNAMIC_STORAGE_BIT); // not mapped: lives in video memory
-    if (glGetError() != GL_NO_ERROR)
+    GLenum err;
+    if ((err = glGetError()) != GL_NO_ERROR)
     {
+        printf("pool resize error! message: %s\n", glErrorString(err));
         glBindBuffer(GL_ARRAY_BUFFER, 0);
         glDeleteBuffers(1, &newBuffer);
         return 0;
@@ -1010,35 +1031,33 @@ void Renderer_Render(int32_t tick, int pad)
     {
         pixelsPerTick = 2.0f / WindowTicks;
         lastWindowTicks = WindowTicks;
-        lookaheadTicks = WindowTicks / 2 < 250 ? WindowTicks / 2 : 250;
     }
 
-    int sweepEnd = viewEnd + lookaheadTicks;
     // the pages that ended left of the previous view are gone, so a view that moved back needs a new sweep,
     // even when its right end did not move (it stops at the end of the song)
-    int incremental = lastSweepEnd >= 0 && sweepEnd >= lastSweepEnd && viewStart >= lastViewStart;
-    if (incremental && (sweepEnd - lastSweepEnd) >= WindowTicks)
+    int incremental = lastSweepEnd >= 0 && viewEnd >= lastSweepEnd && viewStart >= lastViewStart;
+    if (incremental && (viewEnd - lastSweepEnd) >= WindowTicks)
     {
         // the view moved by more than its width (a high tick rate, or a long frame). what was skipped is still swept, so
         // the notes sounding at the new view are there without reading anything back: a fresh sweep with restore_sounding
         // has to read back as much, and the whole budget of it every frame. beyond that many bytes of events a fresh
         // sweep is the cheaper one (a seek)
-        int64_t skipped = timingArr[find_active_tick_idx((int64_t)sweepEnd + 1)].event_offset - timingArr[find_active_tick_idx((int64_t)lastSweepEnd + 1)].event_offset;
+        int64_t skipped = timingArr[find_active_tick_idx((int64_t)viewEnd + 1)].event_offset - timingArr[find_active_tick_idx((int64_t)lastSweepEnd + 1)].event_offset;
         incremental = skipped <= RENDER_BACK_BYTES;
     }
 
     if (!incremental)
     {
         ring_reset();
-        restore_sounding(find_active_tick_idx(viewStart), find_active_tick_idx((int64_t)sweepEnd + 1)); // notes already sounding at the view
-        sweep_range(viewStart, sweepEnd);
+        restore_sounding(find_active_tick_idx(viewStart), find_active_tick_idx((int64_t)viewEnd + 1)); // notes already sounding at the view
+        sweep_range(viewStart, viewEnd);
     }
     else
     {
-        sweep_range(lastSweepEnd + 1, sweepEnd);
+        sweep_range(lastSweepEnd + 1, viewEnd);
     }
 
-    lastSweepEnd = sweepEnd;
+    lastSweepEnd = viewEnd;
     lastViewStart = viewStart;
     flush_patches();
     release_pages(viewStart);
