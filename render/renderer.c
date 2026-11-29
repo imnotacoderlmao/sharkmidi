@@ -37,7 +37,7 @@ typedef struct
 
 static GLuint quadShader, cursorShader, frameUBO;
 static GLint uc_cursorX, uc_halfWidth, uc_yBottom, uc_yTop, uc_lineColor;
-static GLuint vao, cursorVAO, vboBuffer, paletteTex;
+static GLuint vao, cursorVAO, vboBuffer, endBuffer, paletteTex;
 
 // the notes are in video memory in pages of PAGE_NOTES, which the CPU only writes to (glBufferSubData). a note goes into the
 // next slot of the newest page when its note on is met, with EndTick 0 (still sounding, the shader draws it to the right
@@ -77,13 +77,16 @@ typedef struct
 } Patch; // note: the place of the note in the buffer (physical page * PAGE_NOTES + its slot)
 static Patch* patches;
 static int64_t patchN, patchCap;
+// a note lives in two buffers: vboBuffer has StartTick and PackedData (8 bytes), endBuffer has EndTick (4 bytes), so the
+// image the patches go to has one texel per note and GL_MAX_TEXTURE_BUFFER_SIZE allows 3 times the notes it did with
+// the 12 byte layout (the vertex buffer itself has no such limit)
 // the ends of notes that are already in video memory are written one by one: a point per patch, and its fragment stores the
 // end tick into the note buffer, seen as an image (a buffer texture). the work is the number of patches, not the notes
 // of the pages they are in. the points all go to the one pixel of a 1x1 target, only the store matters. the fragment
 // stage is used since every OpenGL 4.2 has image units there (the vertex stage may have none, Ivy Bridge)
 #define PATCH_CHUNK (1 << 16)
 static GLuint patchShader, patchVao, patchVbo, noteTex, patchFbo, patchRb;
-static GLint maxNoteTexels;   // GL_MAX_TEXTURE_BUFFER_SIZE, the pool can not have more than a third of it in notes
+static GLint maxNoteTexels;   // GL_MAX_TEXTURE_BUFFER_SIZE, the pool can not have more notes than this (a note is one texel of the end buffer)
 
 static int paletteUploadPending = 0;
 
@@ -200,22 +203,23 @@ const char* glErrorString(GLenum err)
     }
 }
 
-static void bind_vertex_attribs(GLuint array, GLuint buffer)
+static void bind_vertex_attribs(GLuint array, GLuint buffer, GLuint endBuf)
 {
     glBindVertexArray(array);
     glBindBuffer(GL_ARRAY_BUFFER, buffer);
 
     glEnableVertexAttribArray(0);
-    glVertexAttribIPointer(0, 1, GL_INT, sizeof(RenderNote), (void*)0);
+    glVertexAttribIPointer(0, 1, GL_INT, 8, (void*)0);
     glVertexAttribDivisor(0, 1);
 
-    glEnableVertexAttribArray(1);
-    glVertexAttribIPointer(1, 1, GL_INT, sizeof(RenderNote), (void*)4);
-    glVertexAttribDivisor(1, 1);
-
     glEnableVertexAttribArray(2);
-    glVertexAttribIPointer(2, 1, GL_UNSIGNED_INT, sizeof(RenderNote), (void*)8);
+    glVertexAttribIPointer(2, 1, GL_UNSIGNED_INT, 8, (void*)4);
     glVertexAttribDivisor(2, 1);
+
+    glBindBuffer(GL_ARRAY_BUFFER, endBuf);
+    glEnableVertexAttribArray(1);
+    glVertexAttribIPointer(1, 1, GL_INT, 4, (void*)0);
+    glVertexAttribDivisor(1, 1);
 
     glBindVertexArray(0);
     glBindBuffer(GL_ARRAY_BUFFER, 0);
@@ -258,11 +262,11 @@ static void scatter_init(void)
     glBindFramebuffer(GL_FRAMEBUFFER, 0);
 }
 
-// the note buffer as the image the patches are stored into, called when the buffer is a new one
+// the end buffer as the image the patches are stored into, called when the buffer is a new one
 static void bind_note_image(void)
 {
     glBindTexture(GL_TEXTURE_BUFFER, noteTex);
-    glTexBuffer(GL_TEXTURE_BUFFER, GL_R32UI, vboBuffer);
+    glTexBuffer(GL_TEXTURE_BUFFER, GL_R32UI, endBuffer);
     glBindTexture(GL_TEXTURE_BUFFER, 0);
     glBindImageTexture(0, noteTex, 0, GL_FALSE, 0, GL_WRITE_ONLY, GL_R32UI);
 }
@@ -285,40 +289,55 @@ static void ring_reset(void)
 // buffer starts empty. returns 0, and changes nothing, when there is no memory for it
 static int pool_resize(int newPages, int keep)
 {
-    if ((int64_t)(newPages * PAGE_NOTES * 3) > maxNoteTexels) // a note is 3 texels of the image, more would not be reachable
+    int maxpages = maxNoteTexels / PAGE_NOTES;
+    if ((int64_t)(poolPages * PAGE_NOTES) >= maxNoteTexels) // a note is a texel of the end buffer's image, more would not be reachable
     {
-        printf("resize attempt exceeded more than MaxNoteTexels! (%d) attempted resize to %ld", maxNoteTexels, (int64_t)(newPages * PAGE_NOTES * 3));
+        printf("resize attempt exceeded more than MaxNoteTexels! (%d) attempted resize to %ld", maxNoteTexels, (int64_t)(newPages * PAGE_NOTES));
         return 0;
     }
-    GLuint newBuffer;
-    glGenBuffers(1, &newBuffer);
-    glBindBuffer(GL_ARRAY_BUFFER, newBuffer);
+    newPages = MIN(newPages, maxpages);
+    GLuint nb[2];
+    const GLsizeiptr size[2] = { (GLsizeiptr)newPages * PAGE_NOTES * 8, (GLsizeiptr)newPages * PAGE_NOTES * 4 };
+    glGenBuffers(2, nb);
     while (glGetError() != GL_NO_ERROR) {}
-    glBufferStorage(GL_ARRAY_BUFFER, (GLsizeiptr)newPages * PAGE_NOTES * sizeof(RenderNote), NULL, GL_DYNAMIC_STORAGE_BIT); // not mapped: lives in video memory
     GLenum err;
-    if ((err = glGetError()) != GL_NO_ERROR)
+    for (int k = 0; k < 2; k++)
     {
-        printf("pool resize error! message: %s\n", glErrorString(err));
-        glBindBuffer(GL_ARRAY_BUFFER, 0);
-        glDeleteBuffers(1, &newBuffer);
-        return 0;
+        glBindBuffer(GL_ARRAY_BUFFER, nb[k]);
+        glBufferStorage(GL_ARRAY_BUFFER, size[k], NULL, GL_DYNAMIC_STORAGE_BIT); // not mapped: lives in video memory
+        if ((err = glGetError()) != GL_NO_ERROR)
+        {
+            printf("pool resize error! message: %s\n", glErrorString(err));
+            glBindBuffer(GL_ARRAY_BUFFER, 0);
+            glDeleteBuffers(2, nb);
+            return 0;
+        }
     }
     int old = poolPages;
     if (keep && vboBuffer != 0)
     {
-        glBindBuffer(GL_COPY_READ_BUFFER, vboBuffer);
-        glBindBuffer(GL_COPY_WRITE_BUFFER, newBuffer);
         int copyPages = old < newPages ? old : newPages;
-        glCopyBufferSubData(GL_COPY_READ_BUFFER, GL_COPY_WRITE_BUFFER, 0, 0, (GLsizeiptr)copyPages * PAGE_NOTES * sizeof(RenderNote));
+        const GLuint oldBuf[2] = { vboBuffer, endBuffer };
+        const int bytes[2] = { 8, 4 };
+        for (int k = 0; k < 2; k++)
+        {
+            glBindBuffer(GL_COPY_READ_BUFFER, oldBuf[k]);
+            glBindBuffer(GL_COPY_WRITE_BUFFER, nb[k]);
+            glCopyBufferSubData(GL_COPY_READ_BUFFER, GL_COPY_WRITE_BUFFER, 0, 0, (GLsizeiptr)copyPages * PAGE_NOTES * bytes[k]);
+        }
         glBindBuffer(GL_COPY_READ_BUFFER, 0);
         glBindBuffer(GL_COPY_WRITE_BUFFER, 0);
     }
     glBindBuffer(GL_ARRAY_BUFFER, 0);
     if (vboBuffer != 0)
-        glDeleteBuffers(1, &vboBuffer);
-    vboBuffer = newBuffer;
+    {
+        const GLuint oldBuf[2] = { vboBuffer, endBuffer };
+        glDeleteBuffers(2, oldBuf);
+    }
+    vboBuffer = nb[0];
+    endBuffer = nb[1];
     poolPages = newPages;
-    bind_vertex_attribs(vao, vboBuffer);
+    bind_vertex_attribs(vao, vboBuffer, endBuffer);
     bind_note_image();
     if (keep)
     {
@@ -336,14 +355,26 @@ static void flush_batch(void)
     if (n == 0) return;
     int64_t s = noteHead - n;
     const RenderNote* src = batch;
-    glBindBuffer(GL_ARRAY_BUFFER, vboBuffer);
+    uint32_t sp[PAGE_NOTES * 2], en[PAGE_NOTES];
     while (n > 0)
     {
         int64_t i = (s >> PAGE_SHIFT) - pageOrigin;
         int64_t seg = PAGE_NOTES - (s & PAGE_MASK);
         if (seg > n) seg = n;
         if (i >= pageLo && i < pageHi && pages[i].phys >= 0) // a page dropped for lack of memory has nowhere to go
-            glBufferSubData(GL_ARRAY_BUFFER, ((GLintptr)pages[i].phys * PAGE_NOTES + (s & PAGE_MASK)) * sizeof(RenderNote), (GLsizeiptr)seg * sizeof(RenderNote), src);
+        {
+            for (int64_t k = 0; k < seg; k++)
+            {
+                sp[2 * k] = (uint32_t)src[k].StartTick;
+                sp[2 * k + 1] = src[k].PackedData;
+                en[k] = (uint32_t)src[k].EndTick;
+            }
+            GLintptr at = (GLintptr)pages[i].phys * PAGE_NOTES + (s & PAGE_MASK);
+            glBindBuffer(GL_ARRAY_BUFFER, vboBuffer);
+            glBufferSubData(GL_ARRAY_BUFFER, at * 8, (GLsizeiptr)seg * 8, sp);
+            glBindBuffer(GL_ARRAY_BUFFER, endBuffer);
+            glBufferSubData(GL_ARRAY_BUFFER, at * 4, (GLsizeiptr)seg * 4, en);
+        }
         s += seg;
         src += seg;
         n -= seg;
@@ -536,6 +567,7 @@ void Renderer_Dispose(void)
     sndN = sndCap = revCap = 0;
     pageCap = patchCap = pageLo = pageHi = pageOrigin = livePages = 0;
     glDeleteBuffers(1, &vboBuffer);
+    glDeleteBuffers(1, &endBuffer);
     glDeleteBuffers(1, &patchVbo);
     glDeleteFramebuffers(1, &patchFbo);
     glDeleteRenderbuffers(1, &patchRb);

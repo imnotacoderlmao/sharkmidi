@@ -62,7 +62,7 @@ static const char* PatchFragSrc =
 "layout(r32ui) uniform writeonly uimageBuffer uNotes;\n"
 "flat in uvec2 vPatch;\n"
 "void main() {\n"
-"    imageStore(uNotes, int(vPatch.x) * 3 + 1, uvec4(vPatch.y));\n"
+"    imageStore(uNotes, int(vPatch.x), uvec4(vPatch.y));\n"
 "}\n";
 
 static const char* CursorVertSrc =
