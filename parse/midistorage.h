@@ -2,6 +2,7 @@
 #define midistorage_hdr
 #include "../misc/uint24.h"
 #include <stdint.h>
+#include <stddef.h>
 // eventArr is a byte stream, and every event_offset (timingArr, the track index) is a position in it, in bytes.
 // the events of one track at one tick (a group) are stored as runs of events that share a status and a third
 // byte, which in black midi is nearly all of them:
@@ -52,6 +53,53 @@ typedef struct
     int64_t* anchors;   // anchors[i] = start offset of run i * TG_ANCHOR
     int64_t count;      // number of runs
 } TrackGroupArr;
+
+extern uint8_t* eventArr;
+// ---- reading eventArr ---------------------------------------------------------------------------------------
+// everything that reads the events goes through an EvReader: ev_base(&reader, from, to) returns a pointer b such that
+// b[off] is the byte at offset off of the stream, for every off in [from, to) (and a few bytes after, a decoder may
+// look ahead). b is only good until the next ev_base on the same reader, every thread has its own reader. a reader
+// starts as {0}. ev_present() tells if a file is loaded
+//
+// with -DZSTD_EVENTS the stream is not kept raw: it is cut in blocks of EV_BLOCK bytes, each compressed with zstd, and
+// ev_base decompresses the blocks around the range into the reader's window. eventArr is NULL then. without it
+// eventArr is the stream, and all of this is eventArr + 0
+#ifdef ZSTD_EVENTS
+#define EV_BLOCK_SHIFT 18                   // 256 KiB of stream per block
+#define EV_BLOCK (1 << EV_BLOCK_SHIFT)
+typedef struct
+{
+    const uint8_t* base;                    // window - begin: base[off] for off in [begin, end)
+    int64_t begin, end;                     // stream bytes the window holds, begin is a multiple of EV_BLOCK
+    uint8_t* win;
+    int64_t b0, n, cap;                     // first block in the window, blocks in it, blocks it has room for
+    int winBlocks;                          // blocks a refill reads ahead (at least what the range needs)
+    unsigned gen;                           // which loaded file the window is of
+    void* dctx;
+} EvReader;
+extern unsigned ev_gen;
+const uint8_t* ev_refill(EvReader* r, int64_t from, int64_t to);
+static inline const uint8_t* ev_base(EvReader* r, int64_t from, int64_t to)
+{
+    if (__builtin_expect(from >= r->begin && to <= r->end && r->gen == ev_gen, 1))
+        return r->base;
+    return ev_refill(r, from, to);
+}
+void ev_reader_free(EvReader* r);
+int Events_Present(void);
+// compression while the parser writes the stream (see midistorage.c)
+int Events_Begin(int64_t bytes);
+void Events_Mark(int64_t doneBytes);
+void Events_Work(void);
+int Events_End(void);
+void Events_Free(void);
+#else
+typedef struct { int unused; } EvReader;
+static inline const uint8_t* ev_base(EvReader* r, int64_t from, int64_t to) { (void)r; (void)from; (void)to; return eventArr; }
+static inline void ev_reader_free(EvReader* r) { (void)r; }
+static inline int Events_Present(void) { return eventArr != NULL; }
+static inline void Events_Free(void) {}
+#endif
 
 // last run starting at or before targetOffset (0 when there is none), its start offset goes to *start
 static inline int64_t tg_find(const TrackGroupArr* tg, int64_t targetOffset, int64_t* start)

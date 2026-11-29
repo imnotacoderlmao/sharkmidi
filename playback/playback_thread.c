@@ -8,11 +8,11 @@
 #include <stdio.h>
 #include <stdlib.h>
 #include <stdint.h>
-#include <string.h>
 
 int64_t playednotes = 0, playednotes2 = 0, notespersec = 0;
 double now = 0.0, last = 0.0, delta = 0.0, tick = 0.0;
-double laststatsupdate = 0.0, bpm = 120.0, tickscale = 0.0;
+double bpm = 120.0, tickscale = 0.0;
+double laststatsupdate = 0.0, nextstatsupdate = 0.0;
 volatile int paused = 0, stopping = 1;
 int64_t current_clock = 0;
 static atomic_int playback_running = 0;
@@ -20,6 +20,8 @@ _Atomic double playback_next_due = 0.0;
 static _Atomic int64_t pending_skip = 0;
 double spin_margin = DEFAULT_SPIN_US * 1e-6;
 static TempoEvent* g_tempo_cursor = NULL;
+static RollingAvg mnps_avg = {0};
+TickGroup* timing = NULL;
 
 static void wait_for_next_tick(int64_t due)
 {
@@ -122,6 +124,9 @@ static inline double clock_getTick(void)
 void clock_skip(double ticks)
 {
     atomic_fetch_add(&pending_skip, (int64_t)ticks);
+    rolling_avg_clear(&mnps_avg);        // memset(ra, 0, sizeof *ra)
+    laststatsupdate = now;               // otherwise the first sdt is huge (or the whole time since pause)
+    playednotes2 = Notes_Before(timing - timingArr);   // otherwise a seek produces a giant (or negative) delta_notes
 }
 
 void clock_pause(void)
@@ -139,22 +144,19 @@ void clock_pause(void)
     }
 }
 
-#ifndef NOT_HEADLESS
-double last_time = 0.0, nextstatsupdate = 0.0;
-#endif
-
-TickGroup* timing = NULL;
-static RollingAvg mnps_avg = {0};
-void update_playback_stats(double dt)
+void update_playback_stats(double now)
 {   
     if (stopping)
         return;
+    
+    double sdt = now - laststatsupdate;
+    laststatsupdate = now;
 
-    playednotes = Notes_Before(timing - timingArr); // the groups before the next one to play
+    playednotes = Notes_Before(timing - timingArr);
     int64_t delta_notes = playednotes - playednotes2;
     playednotes2 = playednotes;
-
-    notespersec = rolling_avg_update(&mnps_avg, delta_notes * 60) * (dt/onesixtyh);
+    
+    notespersec = rolling_avg_update(&mnps_avg, (double)delta_notes / sdt, sdt);
 
     printf("tick: %s / %s | notes: %s / %s (%s/s) | bpm: %.2lf | midi thread: %10s fps",
         AddCommas(current_clock), AddCommas(maxTick), AddCommas(playednotes), AddCommas(totalnotes),
@@ -210,7 +212,10 @@ void StartPlayback(int singlethread)
     if (atomic_exchange(&playback_running, 1))
         return;
     stopping = 0, playednotes = 0, playednotes2 = 0;
-    const uint8_t* eventptr = eventArr;
+    EvReader reader = {0};
+#ifdef ZSTD_EVENTS
+    reader.winBlocks = 2; // a refill is a stall of the thread that keeps time, so it reads little at a time
+#endif
     timing = timingArr;
     g_tempo_cursor = tempoArr;
     SysExEvent* sysex = sysexArr;
@@ -242,6 +247,7 @@ void StartPlayback(int singlethread)
         while (timing->tick <= clock)
         {
             int64_t count = (timing + 1)->event_offset;
+            const uint8_t* eventptr = ev_base(&reader, played, count);
             if (!singlethread)
                 Sound_Send(eventptr + played, eventptr + count);
             else
@@ -251,13 +257,11 @@ void StartPlayback(int singlethread)
             played = count;
             current_clock = timing->tick;
             timing++;
-#ifndef NOT_HEADLESS
             if (now >= nextstatsupdate)
             {
-                update_playback_stats(MAX(delta, onesixtyh));
+                update_playback_stats(now);
                 nextstatsupdate = now + onesixtyh;
             }
-#endif
         }
         while (sysex->tick <= clock)
         {
@@ -277,5 +281,7 @@ void StartPlayback(int singlethread)
     SubmitSysEx((SysExEvent){0, 11, rolandreset});    
     notespersec = 0, notespersec = 0, playednotes = 0, playednotes2 = 0;
     puts("\nPlayback finished...");
+    ev_reader_free(&reader);
+    rolling_avg_clear(&mnps_avg);
     atomic_store(&playback_running, 0);
 }

@@ -1076,10 +1076,19 @@ static void ParseTiled(const trackProperties_arr* tracks, TrackTick_arr* hist, c
             int64_t w = relwm;
             while (w < ns && __atomic_load_n(&sdone[w], __ATOMIC_ACQUIRE)) w++;
             if (w > relwm && w < ns)
+            {
                 release_tables(hist, wide, tl, nt, cps, cpstep, (nb * w / ns) * bev, freed_to);
+#ifdef ZSTD_EVENTS
+                // the slices from w on only write at or after their own first tile, so the stream below that is final
+                Events_Mark((nb * w / ns) * bev);
+#endif
+            }
             relwm = w;
             __atomic_store_n(&relbusy, 0, __ATOMIC_RELEASE);
         }
+#ifdef ZSTD_EVENTS
+        Events_Work(); // every thread that finishes a slice helps with the blocks that are final
+#endif
         #endif
         
     }
@@ -1797,6 +1806,9 @@ int LoadMIDI(const char* filepath)
 
     updatestatsandprint("creating main event array\n");
     eventArr = calloc(bytecount + 8, 1); // 8 spare bytes: nothing reads them, they keep a decoder's lookahead inside the allocation
+#ifdef ZSTD_EVENTS
+    Events_Begin((int64_t)bytecount); // compresses what is finished as the parse goes, the raw stream is never whole in memory
+#endif
     TR_LAP(evalloc, trmark);
 
     loadedtracks = 0;
@@ -1835,6 +1847,11 @@ int LoadMIDI(const char* filepath)
     free(startOffsets);
     free(wide);
     munmap(filePtr, fileLen);
+#ifdef ZSTD_EVENTS
+    updatestatsandprint("\ncompressing events\n");
+    if (!Events_End())
+        puts("the events stay raw"); // Events_Begin had no memory for the block table, ev_base reads the raw stream then
+#endif
     updatestatsandprint("\nfinalizing events and sorting metadata\n");
     timingArr[activetickcount] = (TickGroup){INT64_MAX, (int64_t)bytecount};
     TempoEvent tev = {INT64_MAX, 500000};
@@ -1886,6 +1903,7 @@ void UnloadMIDI(void)
     TimeSigEvent_arr_free(&timesigs);
     SysExEvent_arr_free(&sysexs);
     free(eventArr);
+    Events_Free();
     free(timingArr);
     free(noteAnchor);
     // trackcolors can be toggled between load and unload, so key off the pointer

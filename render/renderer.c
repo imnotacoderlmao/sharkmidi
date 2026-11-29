@@ -85,6 +85,8 @@ static int64_t patchN, patchCap;
 // of the pages they are in. the points all go to the one pixel of a 1x1 target, only the store matters. the fragment
 // stage is used since every OpenGL 4.2 has image units there (the vertex stage may have none, Ivy Bridge)
 #define PATCH_CHUNK (1 << 16)
+// the renderer's reader of the event stream (the render thread is the only one that uses it)
+static EvReader evReader;
 static GLuint patchShader, patchVao, patchVbo, noteTex, patchFbo, patchRb;
 static GLint maxNoteTexels;   // GL_MAX_TEXTURE_BUFFER_SIZE, the pool can not have more notes than this (a note is one texel of the end buffer)
 
@@ -566,6 +568,7 @@ void Renderer_Dispose(void)
     rev = NULL;
     sndN = sndCap = revCap = 0;
     pageCap = patchCap = pageLo = pageHi = pageOrigin = livePages = 0;
+    ev_reader_free(&evReader);
     glDeleteBuffers(1, &vboBuffer);
     glDeleteBuffers(1, &endBuffer);
     glDeleteBuffers(1, &patchVbo);
@@ -764,8 +767,7 @@ static void restore_sounding(int64_t idx0, int64_t idxEnd)
 {
     kb_zero();
     sndN = 0;
-    if (idx0 <= 0 || timingArr == NULL || eventArr == NULL) return;
-    const uint8_t* messages = (const uint8_t*)eventArr;
+    if (idx0 <= 0 || timingArr == NULL || !Events_Present()) return;
     int64_t budget = RENDER_BACK_BYTES;
     if (idxEnd > idx0)
     {
@@ -806,6 +808,7 @@ static void restore_sounding(int64_t idx0, int64_t idxEnd)
                 }
                 int64_t runEnd = groupEnd < nextOffset ? groupEnd : nextOffset;
                 // the body is one parenthesised expression: a macro argument splits at every comma outside ()
+                const uint8_t* messages = ev_base(&evReader, cur, runEnd);
                 EV_RUNS(messages + cur, messages + runEnd, st, third, key, ,
                 {
                     if (UNLIKELY(n == revCap)) rev_grow();
@@ -877,8 +880,6 @@ static void sweep_range(int64_t fromTick, int64_t toTick)
 {
     if (activetickcount == 0 || timingArr == NULL) return;
 
-    uint8_t* messages = (uint8_t*)eventArr;
-
     int64_t limit = toTick < maxTick ? toTick : maxTick;
     int bn = batchN;
 
@@ -898,7 +899,7 @@ static void sweep_range(int64_t fromTick, int64_t toTick)
 
         if (trackGroups.runs == NULL || trackGroups.count == 0)
         {
-            currentOffset = process_run_events(messages, 0, currentOffset, nextOffset, tick, &bn);
+            currentOffset = process_run_events((uint8_t*)ev_base(&evReader, currentOffset, nextOffset), 0, currentOffset, nextOffset, tick, &bn);
         }
         else
         {
@@ -906,7 +907,7 @@ static void sweep_range(int64_t fromTick, int64_t toTick)
             {
                 if (groupIdx >= trackGroups.count)
                 {
-                    currentOffset = process_run_events(messages, 0, currentOffset, nextOffset, tick, &bn);
+                    currentOffset = process_run_events((uint8_t*)ev_base(&evReader, currentOffset, nextOffset), 0, currentOffset, nextOffset, tick, &bn);
                     break;
                 }
 
@@ -914,7 +915,7 @@ static void sweep_range(int64_t fromTick, int64_t toTick)
                 int64_t runEnd = groupEnd;
                 if (runEnd > nextOffset) runEnd = nextOffset;
 
-                currentOffset = process_run_events(messages, trackGroups.tracks[groupIdx], currentOffset, runEnd, tick, &bn);
+                currentOffset = process_run_events((uint8_t*)ev_base(&evReader, currentOffset, runEnd), trackGroups.tracks[groupIdx], currentOffset, runEnd, tick, &bn);
 
                 if (currentOffset >= groupEnd)
                 {

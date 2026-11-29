@@ -12,12 +12,15 @@
 int main(int argc, char* argv[])
 {
     char welcome[] = 
-    "========== sharkmidi commit #42 ==========\n"
+    "========== sharkmidi commit #43 ==========\n"
 #ifdef USE_TSC_CLOCK
     "you are using a build of sharkmidi that uses __rdtsc() for time fetches. playback might drift a little.\n"
 #endif
 #ifndef NOT_HEADLESS
     "you are using a build of sharkmidi thats headless, hopefully for people that run in pentium 3's\n"
+#endif
+#ifdef ZSTD_EVENTS
+    "zstd compression enabled in this build, playback and render might be slower, but memory usage is also a lot lower\n"
 #endif
     "optionally, you could add a file path after the executable for the it to load a midi immediately, like:\n"
     "   ./sharkmidi (single threaded playback) (midi file directory)\n"

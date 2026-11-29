@@ -13,6 +13,7 @@ USE_OPENMP  := $(call to_lower,$(multiprocessing))
 IS_DEBUG    := $(call to_lower,$(debug))
 USE_TSC     := $(call to_lower,$(use_tsc))
 IS_HEADLESS := $(call to_lower,$(headless))
+ZSTD_ON = $(shell echo $(do_zstd) | tr A-Z a-z)
 
 IS_MINGW := $(findstring mingw,$(shell $(CC) -dumpmachine))$(findstring w64,$(shell $(CC) -dumpmachine))
 
@@ -27,6 +28,11 @@ else
                -fno-stack-protector -fno-semantic-interposition -fno-plt \
                -fno-unwind-tables -fno-asynchronous-unwind-tables -fno-ident
     LDFLAGS += -Wl,-rpath,'$$ORIGIN' -Wl,--gc-sections -Wl,--build-id=none -flto=auto -s
+endif
+
+ifeq (${ZSTD_ON}, true)
+    CFLAGS += -DZSTD_EVENTS
+    LDFLAGS += -lzstd
 endif
 
 ifeq ($(USE_TSC),true)

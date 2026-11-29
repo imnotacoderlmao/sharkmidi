@@ -1,34 +1,58 @@
 #ifndef UTIL_H
 #define UTIL_H
 
+#include <string.h>
 #define MIN(a, b) (((a) < (b)) ? (a) : (b))
 #define MAX(a, b) (((a) > (b)) ? (a) : (b))
 #define UNLIKELY(x) __builtin_expect(!!(x), 0)
 #define onesixtyh 0.016666666
 #define ROLLING_SIZE 60
-typedef struct 
-{
-    double values[ROLLING_SIZE];
-    double sum;
+#define ROLLING_SECONIDS 1.0
+#define BUCKET_DT (ROLLING_SECONIDS / ROLLING_SIZE)
+
+typedef struct {
+    double sum_vals[ROLLING_SIZE];  // sum of value*dt per bucket
+    double sum_dts[ROLLING_SIZE];   // sum of dt per bucket
+    double total_vals, total_delta; // running totals
+    double cur_time;                // time elapsed in current bucket
     int head;
-    int count;
 } RollingAvg;
 
-static double rolling_avg_update(RollingAvg* ra, double new_val) 
+static double rolling_avg_update(RollingAvg* ra, double x, double dt)
 {
-    if (ra->count < ROLLING_SIZE) 
-    {
-        ra->sum += new_val;
-        ra->values[ra->head] = new_val;
-        ra->count++;
-    } else 
-    {
-        ra->sum -= ra->values[ra->head];
-        ra->sum += new_val;
-        ra->values[ra->head] = new_val;
+    ra->sum_vals[ra->head] += x * dt;
+    ra->sum_dts[ra->head] += dt;
+    ra->total_vals += x * dt;
+    ra->total_delta += dt;
+
+    ra->cur_time += dt;
+    if (UNLIKELY(ra->cur_time >= ROLLING_SECONIDS)) // huge stall: everything is stale
+    {      
+        memset(ra->sum_vals, 0, sizeof ra->sum_vals); 
+        memset(ra->sum_dts, 0, sizeof ra->sum_dts);
+        ra->total_vals = x * dt; ra->total_delta = dt;
+        ra->sum_vals[0] = ra->total_vals;
+        ra->sum_dts[0] = dt;
+        ra->head = 0; ra->cur_time = 0.0;
+        return x;
     }
-    ra->head = (ra->head + 1) % ROLLING_SIZE;
-    return ra->sum / ra->count;
+    while (ra->cur_time >= BUCKET_DT) 
+    {
+        ra->cur_time -= BUCKET_DT;
+        ra->head = (ra->head + 1) % ROLLING_SIZE;
+        ra->total_vals -= ra->sum_vals[ra->head];
+        ra->total_delta -= ra->sum_dts[ra->head];
+        ra->sum_vals[ra->head] = ra->sum_dts[ra->head] = 0.0;
+    }
+    return ra->total_delta > 0.0 ? ra->total_vals / ra->total_delta : x;
+}
+
+static void rolling_avg_clear(RollingAvg* ra)
+{
+    memset(ra->sum_vals, 0, sizeof ra->sum_vals); 
+    memset(ra->sum_dts, 0, sizeof ra->sum_dts);
+    ra->total_delta = ra->total_vals = 0.0;
+    ra->head = 0;
 }
 
 #endif
