@@ -13,7 +13,7 @@ USE_OPENMP  := $(call to_lower,$(multiprocessing))
 IS_DEBUG    := $(call to_lower,$(debug))
 USE_TSC     := $(call to_lower,$(use_tsc))
 IS_HEADLESS := $(call to_lower,$(headless))
-ZSTD_ON = $(shell echo $(do_zstd) | tr A-Z a-z)
+ZSTD_ON     := $(call to_lower,$(do_zstd))
 
 IS_MINGW := $(findstring mingw,$(shell $(CC) -dumpmachine))$(findstring w64,$(shell $(CC) -dumpmachine))
 

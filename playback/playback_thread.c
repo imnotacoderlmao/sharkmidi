@@ -143,13 +143,9 @@ void clock_pause(void)
         paused = 0;
     }
 }
-
-void update_playback_stats(double now)
+double sdt = 0.0;
+void update_playback_stats()
 {   
-    if (stopping)
-        return;
-    
-    double sdt = now - laststatsupdate;
     laststatsupdate = now;
 
     playednotes = Notes_Before(timing - timingArr);
@@ -257,11 +253,6 @@ void StartPlayback(int singlethread)
             played = count;
             current_clock = timing->tick;
             timing++;
-            if (now >= nextstatsupdate)
-            {
-                update_playback_stats(now);
-                nextstatsupdate = now + onesixtyh;
-            }
         }
         while (sysex->tick <= clock)
         {
@@ -269,6 +260,8 @@ void StartPlayback(int singlethread)
             sysex++;
         }
         current_clock = clock;
+        if((sdt = (now - laststatsupdate)) >= onesixtyh) // this is cursed, i dont like this syntax
+            update_playback_stats();
         int64_t next = MIN(timing->tick, sysex->tick);
         if (clock < next)
             wait_for_next_tick(next);
