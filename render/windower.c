@@ -333,6 +333,8 @@ void Window_Run(const char* filepath)
             stopping = 1; 
 
         smoothed_fps = rolling_avg_update(&fpsavg, 1.0 / delta_time, delta_time);
+        if (!stopping)
+            update_playback_stats(get_time() - laststatsupdate);
 
         if (uivisible)
         {

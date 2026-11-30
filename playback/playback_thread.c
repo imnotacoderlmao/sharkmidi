@@ -124,9 +124,6 @@ static inline double clock_getTick(void)
 void clock_skip(double ticks)
 {
     atomic_fetch_add(&pending_skip, (int64_t)ticks);
-    rolling_avg_clear(&mnps_avg);        // memset(ra, 0, sizeof *ra)
-    laststatsupdate = now;               // otherwise the first sdt is huge (or the whole time since pause)
-    playednotes2 = Notes_Before(timing - timingArr);   // otherwise a seek produces a giant (or negative) delta_notes
 }
 
 void clock_pause(void)
@@ -144,9 +141,9 @@ void clock_pause(void)
     }
 }
 double sdt = 0.0;
-void update_playback_stats()
+void update_playback_stats(double sdt)
 {   
-    laststatsupdate = now;
+    laststatsupdate = get_time();
 
     playednotes = Notes_Before(timing - timingArr);
     int64_t delta_notes = playednotes - playednotes2;
@@ -247,9 +244,7 @@ void StartPlayback(int singlethread)
             if (!singlethread)
                 Sound_Send(eventptr + played, eventptr + count);
             else
-                EV_RUNS(eventptr + played, eventptr + count, st, third, key, const uint32_t head = st | (third << 16);
-                        ,KDMAPI_SendDirectData(head | (key << 8)););
-
+                EV_RUNS(eventptr + played, eventptr + count, st, third, key, const uint32_t head = st | (third << 16);, KDMAPI_SendDirectData(head | (key << 8)););
             played = count;
             current_clock = timing->tick;
             timing++;
@@ -260,8 +255,10 @@ void StartPlayback(int singlethread)
             sysex++;
         }
         current_clock = clock;
-        if((sdt = (now - laststatsupdate)) >= onesixtyh) // this is cursed, i dont like this syntax
-            update_playback_stats();
+#ifndef NOT_HEADLESS
+        if((sdt = (now - laststatsupdate)) >= onesixtyh) // this is cursed, i dont like this syntax - Copy
+            update_playback_stats(sdt);
+#endif
         int64_t next = MIN(timing->tick, sysex->tick);
         if (clock < next)
             wait_for_next_tick(next);
