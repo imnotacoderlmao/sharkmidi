@@ -122,26 +122,6 @@ static KbChunk* kbChunks;
 static int kbChunkCount, kbChunkCap;
 static int kbUsed;           // blocks used in the last chunk
 
-// notes that are already sounding where a full sweep starts (see restore_sounding). tick is the start of the note,
-// pos orders notes of one tick back into file order, unmatched is how many note ons of the key are still open
-typedef struct 
-{ 
-    int64_t tick; 
-    int64_t pos; 
-    uint32_t track; 
-    uint32_t unmatched; 
-    uint8_t st, key, vel; 
-} Sounding;
-typedef struct 
-{ 
-    int64_t tick; 
-    uint32_t track; 
-    uint8_t st, key, third; 
-} RevEvent;
-static Sounding* snd;
-static RevEvent* rev;
-static int64_t sndN, sndCap, revCap;
-
 #ifdef DONT_OVERLAP_REMOVE
 // nodes 1.. of the older open notes of the keys: stSlot[n] is the note, stNext[n] the node of the one older than it (0:
 // none). nodes of ended notes go to the free list. a key with no overlapping notes never uses one
@@ -649,13 +629,8 @@ void Renderer_Dispose(void)
     kb_release();
     free(pages);
     free(patches);
-    free(snd);
-    free(rev);
     pages = NULL;
     patches = NULL;
-    snd = NULL;
-    rev = NULL;
-    sndN = sndCap = revCap = 0;
     pageCap = patchCap = pageLo = pageHi = pageOrigin = livePages = 0;
     ev_reader_free(&evReader);
     glDeleteBuffers(1, &vboBuffer);
@@ -811,170 +786,12 @@ static int64_t find_active_tick_idx(int64_t targetTick)
     return ans;
 }
 
-
-// ---- sounding notes at the start of a full sweep ------------------------------------------------------------------
-// a full sweep (seek, zoom, jump back) used to start one window before the view, so a note that started earlier and is
-// still sounding was never loaded. restore_sounding rebuilds those notes by reading the events before idx0 backwards:
-// per key, a note off is a pending off, a note on with a pending off cancels it, a note on with nothing pending is
-// still sounding (with nested ons the earliest unmatched one started the note, the number of them is the key's count,
-// as in process_one_event). the notes go into the pages first, in start order, then the normal sweep goes on from the view.
-// only RENDER_BACK_BYTES of events (or twice the swept window, if bigger) are read back: a note that is still sounding
-// from before that is missed
-#ifndef RENDER_BACK_BYTES
-#define RENDER_BACK_BYTES (16 << 20)
-#endif
-#ifndef BACK_CHUNK
-#define BACK_CHUNK (256 << 10)
-#endif
-
 static inline KeyHeader* kb_block(uint32_t track, uint32_t channel)
 {
     if (UNLIKELY(track >= (uint64_t)kbTracks)) kb_grow(track);
     KeyHeader** slot = &kbTab[((int64_t)track << 4) | channel];
     if (UNLIKELY(!*slot)) *slot = kb_alloc();
     return *slot;
-}
-
-static void __attribute__((noinline)) rev_grow(void)
-{
-    revCap = revCap ? revCap * 2 : (1 << 16);
-    rev = (RevEvent*)realloc(rev, (size_t)revCap * sizeof(RevEvent));
-}
-
-static int cmp_sounding(const void* a, const void* b)
-{
-    const Sounding* x = (const Sounding*)a;
-    const Sounding* y = (const Sounding*)b;
-    if (x->tick != y->tick) return x->tick < y->tick ? -1 : 1;
-    if (x->track != y->track) return x->track < y->track ? -1 : 1;
-    return (x->pos < y->pos) - (x->pos > y->pos); // earlier in the file = larger pos, first
-}
-
-static void restore_sounding(int64_t idx0, int64_t idxEnd)
-{
-    kb_zero();
-    sndN = 0;
-    if (idx0 <= 0 || timingArr == NULL || !Events_Present()) return;
-    int64_t budget = RENDER_BACK_BYTES;
-    if (idxEnd > idx0)
-    {
-        int64_t window = 2 * (timingArr[idxEnd].event_offset - timingArr[idx0].event_offset);
-        if (window > budget) budget = window;
-    }
-    const int64_t endOff = timingArr[idx0].event_offset;
-    int64_t pos = 0;
-    for (int64_t ce = idx0; ce > 0;)
-    {
-        int64_t cs = ce - 1;
-        while (cs > 0 && timingArr[ce].event_offset - timingArr[cs - 1].event_offset <= BACK_CHUNK) cs--;
-        if (endOff - timingArr[cs].event_offset > budget) break;
-
-        // the chunk, decoded forward
-        int64_t n = 0;
-        int64_t cur = timingArr[cs].event_offset;
-        int64_t gs = 0, gi = 0;
-        const int indexed = trackGroups.runs && trackGroups.count > 0;
-        if (indexed)
-        {
-            gi = tg_find(&trackGroups, cur, &gs);
-            while ((gi < trackGroups.count) && (gs + trackGroups.runs[gi] <= cur))
-                gs += trackGroups.runs[gi++];
-        }
-        for (int64_t idx = cs; idx < ce; idx++)
-        {
-            const int64_t tick = timingArr[idx].tick;
-            const int64_t nextOffset = timingArr[idx + 1].event_offset;
-            while (cur < nextOffset)
-            {
-                uint32_t track = 0;
-                int64_t groupEnd = nextOffset;
-                if (indexed && gi < trackGroups.count)
-                {
-                    track = trackGroups.tracks[gi];
-                    groupEnd = gs + trackGroups.runs[gi];
-                }
-                int64_t runEnd = groupEnd < nextOffset ? groupEnd : nextOffset;
-                // the body is one parenthesised expression: a macro argument splits at every comma outside ()
-                const uint8_t* messages = ev_base(&evReader, cur, runEnd);
-                EV_RUNS(messages + cur, messages + runEnd, st, third, key, ,
-                {
-                    if (UNLIKELY(n == revCap)) rev_grow();
-                    rev[n++] = ((RevEvent){tick, track, (uint8_t)st, (uint8_t)key, (uint8_t)third});
-                });
-                cur = runEnd;
-                if (indexed && gi < trackGroups.count && cur >= groupEnd)
-                {
-                    gs = groupEnd;
-                    gi++;
-                }
-            }
-        }
-
-        // the same events, last first
-        for (int64_t i = n - 1; i >= 0; i--, pos++)
-        {
-            const RevEvent* e = &rev[i];
-            const uint32_t statusHigh = e->st & 0xF0u;
-            if (statusHigh != 0x90 && statusHigh != 0x80) continue;
-            // count: note offs still to be matched. slot: 1 + the index of its sounding note
-            KeyHeader* k = &kb_block(e->track, e->st & 0x0Fu)[e->key];
-            if (statusHigh == 0x80)
-                k->count++;
-            else if (k->count > 0)
-                k->count--;
-#ifdef DONT_OVERLAP_REMOVE
-            else // every note on that is not matched is a sounding note of its own (the note offs end the newest note first, as key_off does)
-            {
-                if (UNLIKELY(sndN == sndCap))
-                {
-                    sndCap = sndCap ? sndCap * 2 : 1024;
-                    snd = (Sounding*)realloc(snd, (size_t)sndCap * sizeof(Sounding));
-                }
-                snd[sndN++] = (Sounding){.tick = e->tick, .pos = pos, .track = e->track, .unmatched = 1, .st = e->st, .key = e->key, .vel = e->third};
-            }
-#else
-            else
-            {
-                if (k->slot == 0)
-                {
-                    if (UNLIKELY(sndN == sndCap))
-                    {
-                        sndCap = sndCap ? sndCap * 2 : 1024;
-                        snd = (Sounding*)realloc(snd, (size_t)sndCap * sizeof(Sounding));
-                    }
-                    snd[sndN] = (Sounding){0};
-                    k->slot = (uint32_t)++sndN;
-                }
-                Sounding* sn = &snd[k->slot - 1];
-                sn->unmatched++;
-                sn->tick = e->tick; // an earlier one than the last, it is the one that started the note
-                sn->pos = pos;
-                sn->track = e->track;
-                sn->st = e->st;
-                sn->key = e->key;
-                sn->vel = e->third;
-            }
-#endif
-        }
-        ce = cs;
-    }
-
-    kb_zero();
-    if (sndN == 0) return;
-    qsort(snd, (size_t)sndN, sizeof(Sounding), cmp_sounding);
-    int bn = batchN;
-    for (int64_t i = 0; i < sndN; i++)
-    {
-        const Sounding* sn = &snd[i];
-        KeyHeader* k = &kb_block(sn->track, sn->st & 0x0Fu)[sn->key];
-        const uint32_t color = ((sn->track & 15) << 4) | (sn->st & 0x0F);
-        process_one_event(k, 0x90, sn->key, sn->vel, color, sn->tick, &bn);
-#ifndef DONT_OVERLAP_REMOVE
-        k->count = (int32_t)sn->unmatched;
-#endif
-    }
-    batchN = bn;
-    flush_batch();
 }
 
 static void sweep_range(int64_t fromTick, int64_t toTick)
@@ -1167,23 +984,12 @@ void Renderer_Render(int32_t tick, int pad)
         lastWindowTicks = WindowTicks;
     }
 
-    // the pages that ended left of the previous view are gone, so a view that moved back needs a new sweep,
-    // even when its right end did not move (it stops at the end of the song)
     int incremental = lastSweepEnd >= 0 && viewEnd >= lastSweepEnd && viewStart >= lastViewStart;
-    if (incremental && (viewEnd - lastSweepEnd) >= WindowTicks)
-    {
-        // the view moved by more than its width (a high tick rate, or a long frame). what was skipped is still swept, so
-        // the notes sounding at the new view are there without reading anything back: a fresh sweep with restore_sounding
-        // has to read back as much, and the whole budget of it every frame. beyond that many bytes of events a fresh
-        // sweep is the cheaper one (a seek)
-        int64_t skipped = timingArr[find_active_tick_idx((int64_t)viewEnd + 1)].event_offset - timingArr[find_active_tick_idx((int64_t)lastSweepEnd + 1)].event_offset;
-        incremental = skipped <= RENDER_BACK_BYTES;
-    }
-
     if (!incremental)
     {
+        // the pages that ended left of the previous view are gone, so a view that moved back needs a new sweep,
+        // even when its right end did not move (it stops at the end of the song)
         ring_reset();
-        restore_sounding(find_active_tick_idx(viewStart), find_active_tick_idx((int64_t)viewEnd + 1)); // notes already sounding at the view
         sweep_range(viewStart, viewEnd);
     }
     else
