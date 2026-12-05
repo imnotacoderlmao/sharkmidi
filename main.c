@@ -12,18 +12,21 @@
 int main(int argc, char* argv[])
 {
     char welcome[] = 
-    "========== sharkmidi commit #44 ==========\n"
+    "========== sharkmidi commit #45 ==========\n"
 #ifdef USE_TSC_CLOCK
     "you are using a build of sharkmidi that uses __rdtsc() for time fetches. playback might drift a little.\n"
-#endif
-#ifndef NOT_HEADLESS
-    "you are using a build of sharkmidi thats headless, hopefully for people that run in pentium 3's\n"
 #endif
 #ifdef ZSTD_EVENTS
     "zstd compression enabled in this build, playback and render might be slower, but memory usage is also a lot lower\n"
 #endif
+#ifndef NOT_HEADLESS
+    "you are using a build of sharkmidi thats headless, hopefully for people that run in pentium 3's\n"
+    "optionally, you could also enabled buffered sends here, like:\n"
+    "   ./sharkmidi (midi file directory) (single threaded playback bool)\n"
+#else
     "optionally, you could add a file path after the executable for the it to load a midi immediately, like:\n"
-    "   ./sharkmidi (single threaded playback) (midi file directory)\n"
+    "   ./sharkmidi (single threaded playback bool) (midi file directory)\n"
+#endif
     "controls are:\n"   
 #ifdef NOT_HEADLESS
     "   up = zoom in, down = zoom out\n"
@@ -57,8 +60,10 @@ int main(int argc, char* argv[])
 #else
     if (argc < 2) { puts("headless mode, please input a file after the executable!"); return 0; }
     LoadMIDI(argv[1]);
-    int singlethread = (argc >= 3) && strcmp(argv[2], "true") == 0? 1 : 0;
+    int singlethread = (argc >= 3) && !strcmp(argv[2], "false")? 0 : 1;
     Sound_Init(singlethread);
+    puts("sleeping 1 second for synth init");
+    os_sleep_ms(1000);
     StartPlayback(singlethread);
     UnloadMIDI();
     Sound_Close();

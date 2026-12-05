@@ -141,6 +141,7 @@ void clock_pause(void)
     }
 }
 double sdt = 0.0;
+#ifndef DEDICATED_STATS_THREAD
 void update_playback_stats(double sdt)
 {   
     laststatsupdate = get_time();
@@ -158,6 +159,30 @@ void update_playback_stats(double sdt)
         printf(" | %s voices", AddCommas(KDMAPI_GetVoiceCount()));
     fputs("    \r", stdout);
 }
+#else
+void stats_thread()
+{   
+    while (!stopping)
+    {
+        if (current_clock > maxTick) 
+            stopping = 1;
+        playednotes = Notes_Before(timing - timingArr);
+        int64_t delta_notes = playednotes - playednotes2;
+        playednotes2 = playednotes;
+        
+        notespersec = rolling_avg_update(&mnps_avg, (double)delta_notes / onesixtyh, onesixtyh);
+        
+        printf("tick: %s / %s | notes: %s / %s (%s/s) | bpm: %.2lf | midi thread: %10s fps",
+            AddCommas(current_clock), AddCommas(maxTick), AddCommas(playednotes), AddCommas(totalnotes),
+            AddCommas(notespersec), bpm, AddCommas(1 / delta));
+        if (voicefetching)
+            printf(" | %s voices", AddCommas(KDMAPI_GetVoiceCount()));
+        fputs("    \r", stdout);
+        os_sleep_ms(16);
+    }
+}
+THREAD_FN(stats_thread_entry) { stats_thread(); THREAD_DONE; }
+#endif
 
 void SubmitSysEx(SysExEvent sysex)
 {
@@ -209,6 +234,9 @@ void StartPlayback(int singlethread)
 #ifdef ZSTD_EVENTS
     reader.winBlocks = 2; // a refill is a stall of the thread that keeps time, so it reads little at a time
 #endif
+#ifdef DEDICATED_STATS_THREAD
+    spawn_thread(stats_thread_entry, NULL);
+#endif
     timing = timingArr;
     g_tempo_cursor = tempoArr;
     SysExEvent* sysex = sysexArr;
@@ -258,6 +286,8 @@ void StartPlayback(int singlethread)
 #ifndef NOT_HEADLESS
         if((sdt = (now - laststatsupdate)) >= onesixtyh) // this is cursed, i dont like this syntax - Copy
             update_playback_stats(sdt);
+        if (clock > maxTick) 
+            stopping = 1;
 #endif
         int64_t next = MIN(timing->tick, sysex->tick);
         if (clock < next)

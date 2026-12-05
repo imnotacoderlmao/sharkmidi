@@ -6,6 +6,30 @@
 #define MAX(a, b) (((a) > (b)) ? (a) : (b))
 #define UNLIKELY(x) __builtin_expect(!!(x), 0)
 #define onesixtyh 0.016666666
+
+// only the thread entry signature and spawn call differ per platform, the bodies above are shared
+#if defined(_WIN32) || defined(_WIN64)
+#include <windows.h>
+#define THREAD_FN(name) static DWORD WINAPI name(LPVOID arg)
+#define THREAD_DONE return 0
+static void spawn_thread(LPTHREAD_START_ROUTINE fn, void* arg)
+{
+    HANDLE handle = CreateThread(NULL, 0, fn, arg, 0, NULL);
+    if (handle)
+        CloseHandle(handle);
+}
+#else
+#include <pthread.h>
+#define THREAD_FN(name) static void* name(void* arg)
+#define THREAD_DONE return NULL
+static void spawn_thread(void* (*fn)(void*), void* arg)
+{
+    pthread_t thread;
+    if (pthread_create(&thread, NULL, fn, arg) == 0)
+        pthread_detach(thread);
+}
+#endif
+
 #define ROLLING_SIZE 60
 #define ROLLING_SECONIDS 1.0
 #define BUCKET_DT (ROLLING_SECONIDS / ROLLING_SIZE)

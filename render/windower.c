@@ -49,29 +49,6 @@ static void run_load(char* filepath)
     free(filepath);
 }
 
-// only the thread entry signature and spawn call differ per platform, the bodies above are shared
-#if defined(_WIN32) || defined(_WIN64)
-#include <windows.h>
-#define THREAD_FN(name) static DWORD WINAPI name(LPVOID arg)
-#define THREAD_DONE return 0
-static void spawn_thread(LPTHREAD_START_ROUTINE fn, void* arg)
-{
-    HANDLE handle = CreateThread(NULL, 0, fn, arg, 0, NULL);
-    if (handle)
-        CloseHandle(handle);
-}
-#else
-#include <pthread.h>
-#define THREAD_FN(name) static void* name(void* arg)
-#define THREAD_DONE return NULL
-static void spawn_thread(void* (*fn)(void*), void* arg)
-{
-    pthread_t thread;
-    if (pthread_create(&thread, NULL, fn, arg) == 0)
-        pthread_detach(thread);
-}
-#endif
-
 THREAD_FN(playback_thread_entry) { StartPlayback((int)(intptr_t)arg); THREAD_DONE; }
 THREAD_FN(playlist_thread_entry) { run_playlist((playlist_t*)arg); THREAD_DONE; }
 THREAD_FN(loading_thread_entry)  { run_load((char*)arg); THREAD_DONE; }
@@ -333,9 +310,10 @@ void Window_Run(const char* filepath)
             stopping = 1; 
 
         smoothed_fps = rolling_avg_update(&fpsavg, 1.0 / delta_time, delta_time);
+#ifndef DEDICATED_STATS_THREAD
         if (!stopping)
             update_playback_stats(get_time() - laststatsupdate);
-
+#endif
         if (uivisible)
         {
             Text_Queue(5, 4, 1.75f, 0.0f, 1.0f, 0.0f,

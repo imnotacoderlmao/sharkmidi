@@ -27,11 +27,24 @@ typedef struct
     int32_t pad[4];      // the std140 block is 48 bytes
 } FrameUniforms;
 
+// DONT_OVERLAP_REMOVE (make dont_overlap_remove=true): every note on is its own note, nothing is merged or cut. the notes of
+// a key that are open at once are a stack: slot is the newest one (the one the next note off ends), below leads to the
+// older ones, in the node pool at (see st_grow). a key's header is 16 bytes then
+#ifdef DONT_OVERLAP_REMOVE
+typedef struct 
+{ 
+    uint32_t slot;   // while count > 0: the number of the newest open note in the pages (low 32 bits, see close_note)
+    int32_t count;   // open notes of the key
+    uint32_t below;  // node of the next older open note, 0 for none
+    uint32_t pad;
+} KeyHeader;
+#else
 typedef struct 
 { 
     uint32_t slot;   // while count > 0: the number of this note in the pages (low 32 bits, see close_note)
     int32_t count; 
 } KeyHeader;
+#endif
 
 #define MAX_WINDOW_TICKS (1 << 27) // keeps viewStart + WindowTicks inside int range
 
@@ -129,6 +142,73 @@ static Sounding* snd;
 static RevEvent* rev;
 static int64_t sndN, sndCap, revCap;
 
+#ifdef DONT_OVERLAP_REMOVE
+// nodes 1.. of the older open notes of the keys: stSlot[n] is the note, stNext[n] the node of the one older than it (0:
+// none). nodes of ended notes go to the free list. a key with no overlapping notes never uses one
+static uint32_t* stSlot;
+static uint32_t* stNext;
+static uint32_t stCap, stTop, stFree;
+
+static void __attribute__((noinline)) st_grow(void)
+{
+    stCap = stCap ? stCap * 2 : (1 << 12);
+    stSlot = (uint32_t*)realloc(stSlot, (size_t)stCap * sizeof(uint32_t));
+    stNext = (uint32_t*)realloc(stNext, (size_t)stCap * sizeof(uint32_t));
+}
+
+// always starts a note: returns 1
+static inline int key_on(KeyHeader* k, uint32_t slot)
+{
+    if (k->count > 0)
+    {
+        uint32_t n;
+        if (stFree) { n = stFree; stFree = stNext[n]; }
+        else { n = ++stTop; if (UNLIKELY(n >= stCap)) st_grow(); }
+        stSlot[n] = k->slot;
+        stNext[n] = k->below;
+        k->below = n;
+    }
+    k->slot = slot;
+    k->count++;
+    return 1;
+}
+
+// the note off ends the newest open note of the key (if there is one), its number goes to *slot
+static inline int key_off(KeyHeader* k, uint32_t* slot)
+{
+    if (k->count <= 0) return 0;
+    *slot = k->slot;
+    if (--k->count > 0)
+    {
+        const uint32_t n = k->below;
+        k->slot = stSlot[n];
+        k->below = stNext[n];
+        stNext[n] = stFree;
+        stFree = n;
+    }
+    return 1;
+}
+#else
+// a note on of a key that is already sounding is not a note, it only counts: the note ends with its last note off.
+// key_on returns 1 when the note on starts a note (slot is its number), key_off when the note off ends one (*slot)
+static inline int key_on(KeyHeader* k, uint32_t slot)
+{
+    if (k->count++ != 0) return 0;
+    k->slot = slot;
+    return 1;
+}
+
+static inline int key_off(KeyHeader* k, uint32_t* slot)
+{
+    if (k->count > 0 && --k->count == 0)
+    {
+        *slot = k->slot;
+        return 1;
+    }
+    return 0;
+}
+#endif
+
 static void kb_release(void)
 {
     for (int i = 0; i < kbChunkCount; i++)
@@ -140,6 +220,12 @@ static void kb_release(void)
     kbChunkCount = kbChunkCap = kbUsed = 0;
     kbTracks = 0;
     maxTrackSeen = 0;
+#ifdef DONT_OVERLAP_REMOVE
+    free(stSlot);
+    free(stNext);
+    stSlot = stNext = NULL;
+    stCap = stTop = stFree = 0;
+#endif
 }
 
 // forgets every note, keeps the blocks
@@ -147,6 +233,9 @@ static void kb_zero(void)
 {
     for (int i = 0; i < kbChunkCount; i++)
         memset(kbChunks[i].blocks, 0, (i + 1 < kbChunkCount ? KB_CHUNK : kbUsed) * 128 * sizeof(KeyHeader));
+#ifdef DONT_OVERLAP_REMOVE
+    stTop = stFree = 0; // every stack is empty now
+#endif
 }
 
 static KeyHeader* kb_alloc(void)
@@ -618,20 +707,20 @@ void process_one_event(KeyHeader* k, uint32_t statusHigh, uint32_t key, uint32_t
 {
     if (statusHigh == 0x90)
     {
-        if (k->count == 0)
+        if (key_on(k, (uint32_t)noteHead))
         {
             if (UNLIKELY((noteHead & PAGE_MASK) == 0)) page_push(bn);
             pages[pageHi - 1].open++;
-            k->slot = (uint32_t)noteHead++;
+            noteHead++;
             batch[(*bn)++] = (RenderNote){.StartTick = (int32_t)tick, .EndTick = 0, .PackedData = (color << 16) | (key << 8) | velocity};
             if (UNLIKELY(*bn == BATCH_NOTES)) batch_full(bn);
         }
-        k->count++;
     }
     else if (statusHigh == 0x80)
     {
-        if (k->count > 0 && --k->count == 0)
-            close_note(k->slot, tick, *bn);
+        uint32_t slot;
+        if (key_off(k, &slot))
+            close_note(slot, tick, *bn);
     }
 }
 
@@ -663,30 +752,28 @@ static int64_t process_run_events(uint8_t* messages, uint32_t track, int64_t cur
             do {
                 b = *p++;
                 const uint32_t key = b & 0x7F;
-                KeyHeader* k = &kb[key];
-                if (k->count == 0)
+                if (key_on(&kb[key], (uint32_t)noteHead))
                 {
                     if (UNLIKELY((noteHead & PAGE_MASK) == 0)) { *bnp = bn; page_push(bnp); bn = *bnp; }
                     pages[pageHi - 1].open++;
-                    k->slot = (uint32_t)noteHead++;
+                    noteHead++;
                     batch[bn++] = (RenderNote){.StartTick = (int32_t)tick, .EndTick = 0, .PackedData = packed | (key << 8)};
                     if (UNLIKELY(bn == BATCH_NOTES)) { *bnp = bn; batch_full(bnp); bn = *bnp; }
                 }
-                k->count++;
             } while (!(b & 0x80));
         }
         else if (statusHigh == 0x80)
         {
             do {
                 b = *p++;
-                KeyHeader* k = &kb[b & 0x7F];
-                if (k->count > 0 && --k->count == 0)
+                uint32_t slot32;
+                if (key_off(&kb[b & 0x7F], &slot32))
                 {
-                    const int64_t n = noteHead - (int64_t)((uint32_t)noteHead - k->slot); // the notes sounding are fewer than 2^32
+                    const int64_t n = noteHead - (int64_t)((uint32_t)noteHead - slot32); // the notes sounding are fewer than 2^32
                     const int64_t inBatch = n - (noteHead - bn);
                     const int64_t i = (n >> PAGE_SHIFT) - pageOrigin;
                     if (UNLIKELY(inBatch < 0 || i < pageLo || i >= pageHi || pages[i].phys < 0))
-                        close_note(k->slot, tick, bn); // in video memory already (or its page was dropped): a patch
+                        close_note(slot32, tick, bn); // in video memory already (or its page was dropped): a patch
                     else
                     {
                         PageInfo* pg = &pages[i];
@@ -835,6 +922,17 @@ static void restore_sounding(int64_t idx0, int64_t idxEnd)
                 k->count++;
             else if (k->count > 0)
                 k->count--;
+#ifdef DONT_OVERLAP_REMOVE
+            else // every note on that is not matched is a sounding note of its own (the note offs end the newest note first, as key_off does)
+            {
+                if (UNLIKELY(sndN == sndCap))
+                {
+                    sndCap = sndCap ? sndCap * 2 : 1024;
+                    snd = (Sounding*)realloc(snd, (size_t)sndCap * sizeof(Sounding));
+                }
+                snd[sndN++] = (Sounding){.tick = e->tick, .pos = pos, .track = e->track, .unmatched = 1, .st = e->st, .key = e->key, .vel = e->third};
+            }
+#else
             else
             {
                 if (k->slot == 0)
@@ -856,6 +954,7 @@ static void restore_sounding(int64_t idx0, int64_t idxEnd)
                 sn->key = e->key;
                 sn->vel = e->third;
             }
+#endif
         }
         ce = cs;
     }
@@ -870,7 +969,9 @@ static void restore_sounding(int64_t idx0, int64_t idxEnd)
         KeyHeader* k = &kb_block(sn->track, sn->st & 0x0Fu)[sn->key];
         const uint32_t color = ((sn->track & 15) << 4) | (sn->st & 0x0F);
         process_one_event(k, 0x90, sn->key, sn->vel, color, sn->tick, &bn);
+#ifndef DONT_OVERLAP_REMOVE
         k->count = (int32_t)sn->unmatched;
+#endif
     }
     batchN = bn;
     flush_batch();

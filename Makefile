@@ -7,6 +7,7 @@ multiprocessing ?= false
 debug ?= false
 use_tsc ?= false
 headless ?= false
+dont_overlap_remove ?= false
 
 IS_NATIVE   := $(call to_lower,$(do_compile_native))
 USE_OPENMP  := $(call to_lower,$(multiprocessing))
@@ -14,6 +15,8 @@ IS_DEBUG    := $(call to_lower,$(debug))
 USE_TSC     := $(call to_lower,$(use_tsc))
 IS_HEADLESS := $(call to_lower,$(headless))
 ZSTD_ON     := $(call to_lower,$(do_zstd))
+STATS_THREAD:= $(call to_lower,$(stats_thread))
+NO_OVERLAP_RM:= $(call to_lower,$(dont_overlap_remove))
 
 IS_MINGW := $(findstring mingw,$(shell $(CC) -dumpmachine))$(findstring w64,$(shell $(CC) -dumpmachine))
 
@@ -37,6 +40,14 @@ endif
 
 ifeq ($(USE_TSC),true)
     CFLAGS += -DUSE_TSC_CLOCK
+endif
+
+ifeq ($(STATS_THREAD),true)
+    CFLAGS += -DDEDICATED_STATS_THREAD
+endif
+
+ifeq ($(NO_OVERLAP_RM),true)
+    CFLAGS += -DDONT_OVERLAP_REMOVE
 endif
 
 ifeq ($(IS_NATIVE),true)
