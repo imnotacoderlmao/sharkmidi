@@ -2,11 +2,15 @@ CC ?= gcc
 BUILD_DIR := build
 
 to_lower = $(shell printf '%s' "$(1)" | tr '[:upper:]' '[:lower:]')
+to_upper = $(shell printf '%s' "$(1)" | tr '[:lower:]' '[:upper:]')
+
 do_compile_native ?= false
 multiprocessing ?= false
 debug ?= false
 use_tsc ?= false
 headless ?= false
+do_zstd ?= false
+stats_thread ?= false
 dont_overlap_remove ?= false
 
 IS_NATIVE   := $(call to_lower,$(do_compile_native))
@@ -88,6 +92,15 @@ all: $(TARGET)
 $(TARGET): $(OBJS)
 	@mkdir -p $(dir $@)
 	$(CC) $(OBJS) -o $@ $(LDFLAGS)
+	@printf "\nsharkmidi built!\n"
+	@printf "do_compile_native   = %s\n" "$(call to_upper,$(IS_NATIVE))"
+	@printf "multiprocessing     = %s\n" "$(call to_upper,$(USE_OPENMP))"
+	@printf "debug               = %s\n" "$(call to_upper,$(IS_DEBUG))"
+	@printf "use_tsc             = %s\n" "$(call to_upper,$(USE_TSC))"
+	@printf "headless            = %s\n" "$(call to_upper,$(IS_HEADLESS))"
+	@printf "do_zstd             = %s\n" "$(call to_upper,$(ZSTD_ON))"
+	@printf "stats_thread        = %s\n" "$(call to_upper,$(STATS_THREAD))"
+	@printf "dont_overlap_remove = %s\n" "$(call to_upper,$(NO_OVERLAP_RM))"
 
 $(BUILD_DIR)/%.o: %.c
 	@mkdir -p $(dir $@)

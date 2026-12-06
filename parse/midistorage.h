@@ -1,6 +1,6 @@
 #ifndef midistorage_hdr
 #define midistorage_hdr
-#include "../misc/uint24.h"
+//#include "../misc/uint24.h"
 #include <stdint.h>
 #include <stddef.h>
 // eventArr is a byte stream, and every event_offset (timingArr, the track index) is a position in it, in bytes.
