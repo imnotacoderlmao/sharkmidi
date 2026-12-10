@@ -76,8 +76,8 @@ ifeq ($(IS_HEADLESS),false)
         ifeq ($(GLFW_WIN_DIR),)
             $(error GLFW_WIN_DIR not set. Stopping compilation)
         endif
-        CFLAGS  += -I$(GLFW_WIN_DIR)/include
-        LDFLAGS += -L$(GLFW_WIN_DIR)/lib-mingw-w64 -lglfw3 -mconsole -lopengl32 -lgdi32 -luser32 -lkernel32
+        CFLAGS  += -I"$(GLFW_WIN_DIR)/include"
+        LDFLAGS += -L"$(GLFW_WIN_DIR)/lib-mingw-w64" -lglfw3 -mconsole -lopengl32 -lgdi32 -luser32 -lkernel32
     endif
 endif
 

@@ -888,14 +888,22 @@ static NOIPA int64_t ParseRange(Cursor* cur, uint8_t* trackEnd, uint8_t* msgPtr,
                                 trackPtr = trackEnd;
                                 continue;
                             }
-                            if (store && len >= 2 && trackPtr[0] != 0 && trackPtr[1] <= 15) // numerator, power of two denominator
+                            if (store && len >= 2) // numerator, power of two denominator
                             {
-                                TimeSigEvent ts = {absolutetime, 0, 0, trackPtr[0], trackPtr[1]};
+                                int numerator = trackPtr[0];
+                                int denom_pow = trackPtr[1];
+                                if (denom_pow > 8 || numerator == 0)
+                                {
+                                    printf("\nokay i might be hallucinating but why the FUCK does your midi have a timesig like %d / %d ???? im not adding this ????\n", trackPtr[0], 1 << denom_pow);
+                                    goto timesig_abort;
+                                }
+                                TimeSigEvent ts = {absolutetime, 0, 0, trackPtr[0], denom_pow};
                                 #ifdef _OPENMP
                                     #pragma omp critical
                                 #endif
                                 TimeSigEvent_arr_push(&timesigs, ts);
                             }
+timesig_abort:
                             trackPtr += len;
                         }
                         else if (readEvent == 0x2F)
