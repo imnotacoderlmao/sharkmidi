@@ -1,5 +1,6 @@
 #include "renderer.h"
 #include "shaders.h"
+#include "stretch.h"
 #include "../parse/midistorage.h"
 #include "../parse/parser.h"
 #include <stdint.h>
@@ -7,6 +8,7 @@
 #include <string.h>
 #include <stdio.h>
 #include "../misc/util.h"
+#include "../playback/playback_thread.h"
 #include "../third_party/conmidi_digit_formatter.h"
 
 typedef struct
@@ -24,7 +26,11 @@ typedef struct
     int32_t uViewEnd;
     int32_t uCurrentTick;
     int32_t uTransparencyEnabled;
-    int32_t pad[4];      // the std140 block is 48 bytes
+    float uPitch[256];   // semitones, by colour index (track & 15) << 4 | channel; the shader reads it as vec4[64]
+    float uGlide[256];   // portamento glide in ticks, 0 is none, the same index
+    int32_t uStretch[4]; // x: pieces of the page's tick to x map (0: linear), y: measures of the page
+    int32_t uPieceT[STRETCH_PIECES][4];
+    float uPieceF[STRETCH_PIECES][4];
 } FrameUniforms;
 
 // DONT_OVERLAP_REMOVE (make dont_overlap_remove=true): every note on is its own note, nothing is merged or cut. the notes of
@@ -115,6 +121,11 @@ typedef struct
     KeyHeader* blocks; 
 } KbChunk;
 static KeyHeader** kbTab;
+// the key of the last note on of every (track, channel), indexed like kbTab (0xFF: none), and the key CC 84 named for the next
+// note (0xFF: none): a note keeps the distance from there to its own key in the top byte of PackedData, for the portamento
+static uint8_t* lastKey;
+static uint8_t* srcKey;
+static int64_t portaNext; // the first event of bendArr the sweep has not looked at
 static int64_t kbTracks;     // tracks kbTab has room for
 #define MAX_RANK 4095         // tracks above this share the last rank when notes start on the same tick
 static uint32_t maxTrackSeen; // highest track (capped at MAX_RANK) a sweep has met
@@ -195,6 +206,9 @@ static void kb_release(void)
         free(kbChunks[i].base);
     free(kbChunks);
     free(kbTab);
+    free(lastKey);
+    free(srcKey);
+    lastKey = srcKey = NULL;
     kbChunks = NULL;
     kbTab = NULL;
     kbChunkCount = kbChunkCap = kbUsed = 0;
@@ -242,10 +256,101 @@ static void kb_grow(uint32_t track)
     while (n <= (int64_t)track) n *= 2;
     kbTab = realloc(kbTab, (size_t)n * 16 * sizeof(KeyHeader*));
     memset(kbTab + kbTracks * 16, 0, (size_t)(n - kbTracks) * 16 * sizeof(KeyHeader*));
+    lastKey = realloc(lastKey, (size_t)n * 16);
+    srcKey = realloc(srcKey, (size_t)n * 16);
+    memset(lastKey + kbTracks * 16, 0xFF, (size_t)(n - kbTracks) * 16);
+    memset(srcKey + kbTracks * 16, 0xFF, (size_t)(n - kbTracks) * 16);
     kbTracks = n;
 }
 
+// ---- pitch ----------------------------------------------------------------------------------------------------
+// a channel's pitch at the cursor, in semitones: its bend (times the bend range), the fine and coarse tuning. the events come
+// from bendArr (the parser collects them) and are applied in tick order up to the cursor tick, from the start when the cursor
+// goes back. the shader moves every note of the channel by it, so the whole channel bends at once, whatever the note's
+// own time. the shader finds it by the colour index, (track & 15) << 4 | channel, so tracks that share it also share the shift
+typedef struct
+{
+    uint16_t bend, fine;  // 14 bit, 8192 is none
+    uint8_t sel[2];       // the selected RPN, msb and lsb (127, 127: none)
+    uint8_t data[2];      // data entry msb and lsb
+    int8_t coarse;        // semitones
+    uint8_t portaOn, portaTime; // CC 65 (64 and up is on), CC 5
+    float range;          // semitones for a full bend
+} PitchState;
+static PitchState* pitchSt;
+static int64_t pitchKeys, pitchNext, pitchTick = -1;
+static float pitchOut[256];
+static float glideSec[256]; // portamento glide time of the channel at the cursor, 0 when it is off
+
+static void pitch_reset(void)
+{
+    for (int64_t i = 0; i < pitchKeys; i++)
+        pitchSt[i] = (PitchState){8192, 8192, {127, 127}, {0, 0}, 0, 0, 0, BendRange};
+    memset(pitchOut, 0, sizeof(pitchOut));
+    memset(glideSec, 0, sizeof(glideSec));
+    pitchNext = 0;
+    pitchTick = -1;
+}
+
+static void pitch_free(void)
+{
+    free(pitchSt);
+    pitchSt = NULL;
+    pitchKeys = 0;
+    memset(pitchOut, 0, sizeof(pitchOut));
+    memset(glideSec, 0, sizeof(glideSec));
+}
+
+static void pitch_init(void)
+{
+    pitch_free();
+    uint32_t maxKey = 0;
+    for (int64_t i = 0; i < bendCount; i++)
+        if (bendArr[i].key > maxKey) maxKey = bendArr[i].key;
+    if (bendCount == 0) return;
+    pitchSt = (PitchState*)malloc(((size_t)maxKey + 1) * sizeof(PitchState));
+    if (!pitchSt) return;
+    pitchKeys = (int64_t)maxKey + 1;
+    pitch_reset();
+}
+
+static void pitch_apply(const BendEvent* e)
+{
+    PitchState* s = &pitchSt[e->key];
+    switch (e->type)
+    {
+        case 0:   s->bend = e->value; break;
+        case 84: return; // the key the next note glides from, the sweep reads it
+        case 65:  s->portaOn = e->value >= 64; break;
+        case 5:   s->portaTime = (uint8_t)e->value; break;
+        case 101: s->sel[0] = (uint8_t)e->value; break;
+        case 100: s->sel[1] = (uint8_t)e->value; break;
+        case 6:
+        case 38:
+            s->data[e->type == 38] = (uint8_t)e->value;
+            if (s->sel[0] == 0 && s->sel[1] == 0) s->range = s->data[0] + s->data[1] / 100.0f;                 // semitones, cents
+            else if (s->sel[0] == 0 && s->sel[1] == 1) s->fine = (uint16_t)((s->data[0] << 7) | s->data[1]);   // +-100 cents
+            else if (s->sel[0] == 0 && s->sel[1] == 2) s->coarse = (int8_t)(s->data[0] - 64);                  // semitones
+            break;
+    }
+    const uint32_t track = trackGroups.runs ? e->key >> 4 : 0; // without the track index every note is of track 0
+    const uint32_t id = ((track & 15) << 4) | (e->key & 15);
+    pitchOut[id] = ((float)((int)s->bend - 8192) / 8192.0f) * s->range + (float)s->coarse + (float)((int)s->fine - 8192) / 8192.0f;
+    glideSec[id] = s->portaOn ? (float)(s->portaTime * s->portaTime) / (127.0f * 127.0f) * PortamentoSeconds : 0.0f;
+}
+
+// the shift of every channel at tick
+static void pitch_update(int64_t tick)
+{
+    if (!pitchSt) return;
+    if (tick < pitchTick) pitch_reset(); // the cursor went back
+    pitchTick = tick;
+    while (pitchNext < bendCount && bendArr[pitchNext].tick <= tick)
+        pitch_apply(&bendArr[pitchNext++]);
+}
+
 static float pixelsPerTick;
+static Stretch stretch;      // the page being drawn, n is 0 when it is not stretched
 static int lastWindowTicks = -1;
 static int lastSweepEnd = -1;
 static int lastViewStart;
@@ -257,6 +362,8 @@ int EnableGlow = 1;
 int EnableTransparency = 0;
 int stationarynotes = 0;
 int StationaryBars = 1;
+float PortamentoSeconds = 1.0f;
+float BendRange = 2.0f; // semitones of a full pitch bend until the file sets the bend range (RPN 0)
 
 const char* glErrorString(GLenum err) 
 {
@@ -605,6 +712,7 @@ void Renderer_InitForMIDI(void)
 {
     isInitialized = 0;
     kb_release(); // the new file has other tracks
+    pitch_init();
     ring_reset();
     lastSweepEnd = -1;
     lastWindowTicks = -1;
@@ -616,6 +724,7 @@ void Renderer_InitForMIDI(void)
 void Renderer_ResetForUnload(void)
 {
     isInitialized = 0;
+    pitch_free();
     ring_reset();
     lastSweepEnd = -1;
     lastWindowTicks = -1;
@@ -627,6 +736,7 @@ void Renderer_Dispose(void)
 {
     isInitialized = 0;
     kb_release();
+    pitch_free();
     free(pages);
     free(patches);
     pages = NULL;
@@ -724,6 +834,7 @@ static int64_t process_run_events(uint8_t* messages, uint32_t track, int64_t cur
         if (statusHigh == 0x90)
         {
             const uint32_t packed = ((((track & 15) << 4) | (st & 0x0F)) << 16) | third;
+            const int64_t ci = ((int64_t)track << 4) | (st & 0x0F);
             do {
                 b = *p++;
                 const uint32_t key = b & 0x7F;
@@ -732,7 +843,11 @@ static int64_t process_run_events(uint8_t* messages, uint32_t track, int64_t cur
                     if (UNLIKELY((noteHead & PAGE_MASK) == 0)) { *bnp = bn; page_push(bnp); bn = *bnp; }
                     pages[pageHi - 1].open++;
                     noteHead++;
-                    batch[bn++] = (RenderNote){.StartTick = (int32_t)tick, .EndTick = 0, .PackedData = packed | (key << 8)};
+                    const uint32_t from = srcKey[ci] != 0xFF ? srcKey[ci] : lastKey[ci]; // CC 84 first
+                    const uint32_t glide = from == 0xFF ? 0 : (uint32_t)(uint8_t)(int8_t)((int)from - (int)key);
+                    srcKey[ci] = 0xFF;
+                    lastKey[ci] = (uint8_t)key;
+                    batch[bn++] = (RenderNote){.StartTick = (int32_t)tick, .EndTick = 0, .PackedData = packed | (key << 8) | (glide << 24)};
                     if (UNLIKELY(bn == BATCH_NOTES)) { *bnp = bn; batch_full(bnp); bn = *bnp; }
                 }
             } while (!(b & 0x80));
@@ -794,12 +909,32 @@ static inline KeyHeader* kb_block(uint32_t track, uint32_t channel)
     return *slot;
 }
 
-static void sweep_range(int64_t fromTick, int64_t toTick)
+// CC 84 (portamento control) up to tick, in tick order, for the notes of that tick
+static void __attribute__((noinline)) apply_porta(int64_t tick)
+{
+    while (portaNext < bendCount && bendArr[portaNext].tick <= tick)
+    {
+        const BendEvent* e = &bendArr[portaNext++];
+        if (e->type != 84) continue;
+        const uint32_t track = trackGroups.runs ? e->key >> 4 : 0;
+        if (UNLIKELY(track >= (uint64_t)kbTracks)) kb_grow(track);
+        srcKey[((int64_t)track << 4) | (e->key & 15)] = (uint8_t)e->value;
+    }
+}
+
+// fresh: the sweep does not go on from the last one, so no note has a key before it
+static void sweep_range(int64_t fromTick, int64_t toTick, int fresh)
 {
     if (activetickcount == 0 || timingArr == NULL) return;
 
     int64_t limit = toTick < maxTick ? toTick : maxTick;
     int bn = batchN;
+    if (fresh)
+    {
+        if (lastKey) memset(lastKey, 0xFF, (size_t)kbTracks * 16);
+        if (srcKey) memset(srcKey, 0xFF, (size_t)kbTracks * 16);
+        portaNext = 0;
+    }
 
     int64_t idx = find_active_tick_idx(fromTick);
     if (idx >= activetickcount) return;
@@ -813,6 +948,7 @@ static void sweep_range(int64_t fromTick, int64_t toTick)
     while (idx < activetickcount && timingArr[idx].tick <= limit)
     {
         int64_t tick = timingArr[idx].tick;
+        if (UNLIKELY(portaNext < bendCount && bendArr[portaNext].tick <= tick)) apply_porta(tick);
         int64_t nextOffset = timingArr[idx + 1].event_offset;
 
         if (trackGroups.runs == NULL || trackGroups.count == 0)
@@ -917,7 +1053,16 @@ static void draw_notes(int viewStart, int viewEnd, int32_t tick, float yBottom, 
         .uTransparencyEnabled = EnableTransparency,
     };
 
+    uniforms.uStretch[0] = stretch.n;
+    uniforms.uStretch[1] = stretch.bars;
+    memcpy(uniforms.uPieceT, stretch.pieceT, sizeof(stretch.pieceT));
+    memcpy(uniforms.uPieceF, stretch.pieceF, sizeof(stretch.pieceF));
+
     glBindBuffer(GL_UNIFORM_BUFFER, frameUBO);
+    memcpy(uniforms.uPitch, pitchOut, sizeof(pitchOut));
+    const float ticksPerSec = (float)((double)ppq * bpm / 60.0);
+    for (int i = 0; i < 256; i++)
+        uniforms.uGlide[i] = glideSec[i] * ticksPerSec;
     glBufferSubData(GL_UNIFORM_BUFFER, 0, sizeof(FrameUniforms), &uniforms);
 
     glUseProgram(quadShader);
@@ -944,7 +1089,8 @@ static void draw_cursor(float cursorX, int screenWidth, float yBottom, float yTo
     glUseProgram(0);
 }
 
-int fbWidth = 0, fbHeight = 0;
+int fbWidth = 0, fbHeight = 0, enablepitchbendvisualizations = 0, stretchmeasures = 0;
+static int pitchWasOn;
 void Renderer_Render(int32_t tick, int pad)
 {
     if (deferredRingCap > 0)
@@ -959,6 +1105,7 @@ void Renderer_Render(int32_t tick, int pad)
         upload_palette();
 
     int viewStart;
+    stretch.n = 0;
     if (stationarynotes)
     {
         // a page is StationaryBars whole measures, counted from measure 0, so it flips on a measure line whatever the time
@@ -968,6 +1115,8 @@ void Renderer_Render(int32_t tick, int pad)
         int64_t pageStart = TimeSig_MeasureStart(first);
         WindowTicks = (int)MAX(1, MIN(TimeSig_MeasureStart(first + bars) - pageStart, MAX_WINDOW_TICKS));
         viewStart = (int)MIN(pageStart, maxTick);
+        if (stretchmeasures)
+            stretch_build(&stretch, first, bars, pageStart, pageStart + WindowTicks);
     }
     else
     {
@@ -990,11 +1139,11 @@ void Renderer_Render(int32_t tick, int pad)
         // the pages that ended left of the previous view are gone, so a view that moved back needs a new sweep,
         // even when its right end did not move (it stops at the end of the song)
         ring_reset();
-        sweep_range(viewStart, viewEnd);
+        sweep_range(viewStart, viewEnd, 1);
     }
     else
     {
-        sweep_range(lastSweepEnd + 1, viewEnd);
+        sweep_range(lastSweepEnd + 1, viewEnd, 0);
     }
 
     lastSweepEnd = viewEnd;
@@ -1007,7 +1156,17 @@ void Renderer_Render(int32_t tick, int pad)
     float yBottom = -1.0f + 2.0f * pad / fbHeight;
     float yTop = 1.0f - 2.0f * pad / fbHeight;
 
+    if (!enablepitchbendvisualizations)
+    {
+        if (pitchWasOn) pitch_reset();
+        pitchWasOn = 0;
+    }
+    else
+    {
+        pitchWasOn = 1;
+        pitch_update(tick);
+    }
     if (NotesDrawnLastFrame > 0)
         draw_notes(viewStart, viewEnd, tick, yBottom, yTop, pixelsPerTick);
-    draw_cursor((float)(tick - viewStart) * pixelsPerTick - 1.0f, fbWidth, yBottom, yTop);
+    draw_cursor(stretch.n > 0 ? stretch_x(&stretch, tick) : (float)(tick - viewStart) * pixelsPerTick - 1.0f, fbWidth, yBottom, yTop);
 }

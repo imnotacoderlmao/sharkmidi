@@ -107,6 +107,39 @@ DEFINE_ARRAY(Checkpoint);
 DEFINE_ARRAY(TempoEvent);
 DEFINE_ARRAY(TimeSigEvent);
 static TimeSigEvent_arr timesigs = {0};
+DEFINE_ARRAY(BendEvent);
+static BendEvent_arr bends = {0};
+static uint32_t bend_seq;
+
+// events that move the pitch (bends, and the controllers of the registered parameters) are rare next to notes, so each takes a
+// lock and a call. the other controllers return right away
+static void __attribute__((noinline)) bend_push(int64_t tick, uint32_t track, uint32_t st, uint32_t data1, uint32_t data2)
+{
+    BendEvent e = {tick, ((track & 0xFFFF) << 4) | (st & 0x0F), 0, 0, 0};
+    if ((st & 0xF0) == 0xE0) // pitch bend: data1 is the low 7 bits
+        e.value = (uint16_t)(((data2 & 0x7F) << 7) | (data1 & 0x7F));
+    else if ((st & 0xF0) == 0xB0 && (data1 == 101 || data1 == 100 || data1 == 6 || data1 == 38 || data1 == 5 || data1 == 65 || data1 == 84)) // RPN select, data entry, portamento
+    {
+        e.type = (uint8_t)data1;
+        e.value = (uint16_t)(data2 & 0x7F);
+    }
+    else
+        return;
+    #ifdef _OPENMP
+        #pragma omp critical(bendpush)
+    #endif
+    {
+        e.seq = bend_seq++;
+        BendEvent_arr_push(&bends, e);
+    }
+}
+
+static int cmp_bend(const void* a, const void* b)
+{
+    const BendEvent* x = a; const BendEvent* y = b;
+    if (x->tick != y->tick) return x->tick < y->tick ? -1 : 1;
+    return (x->seq > y->seq) - (x->seq < y->seq);
+}
 static int64_t timesigs_in_file = 0; // before the default 4/4 is added
 DEFINE_ARRAY(SysExEvent);
 
@@ -667,7 +700,7 @@ void rsb_close(uint8_t* out, int64_t pos, uint32_t* lastkey)
 // decodes one channel event (q points at its status or, with running status, its first data byte),
 // stores it and returns the pointer past it
 static inline __attribute__((always_inline))
-const uint8_t* decode_emit(const uint8_t* q, uint32_t ev, uint8_t* prevEvent, uint8_t* out, int64_t* pos, uint32_t* lastkey, int64_t* notecount)
+const uint8_t* decode_emit(const uint8_t* q, uint32_t ev, uint8_t* prevEvent, uint8_t* out, int64_t* pos, uint32_t* lastkey, int64_t* notecount, int64_t tick, uint32_t track)
 {
     uint32_t st = ev;
     if (ev >= 0x80)
@@ -679,10 +712,14 @@ const uint8_t* decode_emit(const uint8_t* q, uint32_t ev, uint8_t* prevEvent, ui
     uint32_t d1 = q[0];
     // the event length stays a predicted branch (not arithmetic on loaded data) so the next event's address
     // doesn't wait on this event's bytes. program change / channel pressure have a single data byte
-    if (UNLIKELY((st & 0xE0) == 0xC0))
+    if (UNLIKELY((st & 0xF0) >= 0xB0)) // controller, program change, channel pressure, pitch bend
     {
-        rsb_emit(out, pos, lastkey, rsb_key(st, 0), d1);
-        return q + 1;
+        if ((st & 0xE0) == 0xC0)
+        {
+            rsb_emit(out, pos, lastkey, rsb_key(st, 0), d1);
+            return q + 1;
+        }
+        bend_push(tick, track, st, d1, q[1]); // keeps the ones that move the pitch
     }
     uint32_t d2 = q[1];
     *notecount += ((st & 0xF0) == 0x90) & (d2 != 0);
@@ -726,7 +763,7 @@ const uint8_t* decode_skip(const uint8_t* q, uint32_t ev, uint8_t* prevEvent)
 // gdv NULL is a track whose groups are back to back from cur->offset (no other track interleaves, so there is
 // nothing to look up) or that has no channel events at all and is only read for its tempo and sysex events;
 // endOff is then unused and one call parses the whole track
-static NOIPA int64_t ParseRange(Cursor* cur, uint8_t* trackEnd, uint8_t* msgPtr, const void* gdv, int64_t endOff, TempoEvent_arr* tempo, SysExEvent_arr* sysex, const int store, const int wide)
+static NOIPA int64_t ParseRange(Cursor* cur, uint8_t* trackEnd, uint8_t* msgPtr, const void* gdv, int64_t endOff, TempoEvent_arr* tempo, SysExEvent_arr* sysex, const int store, const int wide, uint32_t trk)
 {
     #define GD(i) (wide ? ((const int64_t*)gdv)[i] : (int64_t)((const uint32_t*)gdv)[i])
     uint8_t* trackPtr = cur->ptr;
@@ -759,7 +796,7 @@ static NOIPA int64_t ParseRange(Cursor* cur, uint8_t* trackEnd, uint8_t* msgPtr,
                 }
             }
             absolutetime += delta;
-            if (store) trackPtr = (uint8_t*)decode_emit(q, ev, &prevEvent, msgPtr, &write_pos, &lastkey, &notecount);
+            if (store) trackPtr = (uint8_t*)decode_emit(q, ev, &prevEvent, msgPtr, &write_pos, &lastkey, &notecount, absolutetime, trk);
             else
             {
                 trackPtr = (uint8_t*)decode_skip(q, ev, &prevEvent);
@@ -806,6 +843,7 @@ static NOIPA int64_t ParseRange(Cursor* cur, uint8_t* trackEnd, uint8_t* msgPtr,
                     continue;
                 }
                 notecount += ((readEvent & 0xF0) == 0x90) & (data2 != 0);
+                if (UNLIKELY((readEvent & 0xF0) >= 0xB0) && (readEvent & 0xE0) != 0xC0) bend_push(absolutetime, trk, readEvent, data1, data2);
                 rsb_emit(msgPtr, &write_pos, &lastkey, rsb_key(readEvent, data2), data1);
             }
             else
@@ -935,6 +973,7 @@ timesig_abort:
                 continue;
             }
             notecount += ((prevEvent & 0xF0) == 0x90) & (data2 != 0);
+            if (UNLIKELY((prevEvent & 0xF0) >= 0xB0) && (prevEvent & 0xE0) != 0xC0) bend_push(absolutetime, trk, prevEvent, readEvent, data2);
             rsb_emit(msgPtr, &write_pos, &lastkey, rsb_key(prevEvent, data2), readEvent);
         }
     }
@@ -1059,7 +1098,7 @@ static void ParseTiled(const trackProperties_arr* tracks, TrackTick_arr* hist, c
                     cur[k] = (Cursor){ts + cp.pos, cp.abs, cp.off, (uint32_t)(lo * cpstep), cp.prev};
                 }
                 if (cur[k].offset < t0) // a track whose first group is already in the slice has nothing to skim
-                    ParseRange(&cur[k], te, NULL, gd, t0, NULL, NULL, 0, w);
+                    ParseRange(&cur[k], te, NULL, gd, t0, NULL, NULL, 0, w, 0);
             }
         }
         for (int64_t b = b0; b < b1; b++)
@@ -1072,7 +1111,7 @@ static void ParseTiled(const trackProperties_arr* tracks, TrackTick_arr* hist, c
                 if (cur[k].ptr >= te) continue;
                 int64_t e = last ? INT64_MAX : (b + 1) * bev;
                 if (cur[k].offset >= e) continue; // the next group of this track starts in a later tile
-                notes += ParseRange(&cur[k], te, eventArr, hist[i].data, e, tempo, sysex, 1, wide[i]);
+                notes += ParseRange(&cur[k], te, eventArr, hist[i].data, e, tempo, sysex, 1, wide[i], (uint32_t)i);
             }
         }
         ATOMIC_ADD(playednotes, notes);
@@ -1834,7 +1873,7 @@ int LoadMIDI(const char* filepath)
         trackProperties* currtrack = &tracks.data[i];
         uint8_t* trackstart = filePtr + currtrack->start;
         Cursor cur = {trackstart, 0, startOffsets[i], 0, 0};
-        ATOMIC_ADD(playednotes, ParseRange(&cur, trackstart + currtrack->length, eventArr, NULL, INT64_MAX, &tempos, &sysexs, 1, 0));
+        ATOMIC_ADD(playednotes, ParseRange(&cur, trackstart + currtrack->length, eventArr, NULL, INT64_MAX, &tempos, &sysexs, 1, 0, (uint32_t)i));
         TrackTick_arr_free(&histogram[i]); // memory comes back progressively, and in parallel
         ATOMIC_ADD(loadedtracks, 1);
         printf("(%s/%s) tracks parsed, %s notes parsed\r", AddCommas(loadedtracks), AddCommas(trackAmount), AddCommas(playednotes));
@@ -1870,6 +1909,9 @@ int LoadMIDI(const char* filepath)
     parsetime = end - start;
     qsort(tempos.data, tempos.count, sizeof(TempoEvent), cmp_tempo);
     finalize_timesigs();
+    if (bends.count > 1) qsort(bends.data, bends.count, sizeof(BendEvent), cmp_bend);
+    bendArr = bends.data;
+    bendCount = bends.count;
     qsort(sysexs.data, sysexs.count, sizeof(SysExEvent), cmp_sysex);
     tempoArr = tempos.data;
     sysexArr = sysexs.data;
@@ -1909,6 +1951,10 @@ void UnloadMIDI(void)
     
     TempoEvent_arr_free(&tempos);
     TimeSigEvent_arr_free(&timesigs);
+    BendEvent_arr_free(&bends);
+    bendArr = NULL;
+    bendCount = 0;
+    bend_seq = 0;
     SysExEvent_arr_free(&sysexs);
     free(eventArr);
     Events_Free();

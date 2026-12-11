@@ -14,6 +14,11 @@
 "    int uViewEnd;\n" \
 "    int uCurrentTick;\n" \
 "    int uTransparencyEnabled;\n" \
+"    vec4 uPitch[64];\n" \
+"    vec4 uGlide[64];\n" \
+"    ivec4 uStretch;\n" \
+"    ivec4 uPieceT[32];\n" \
+"    vec4 uPieceF[32];\n" \
 "};\n"
 
 // the glow and the opacity are decided here, once per vertex of a note, so a single flat vec4 (rgb, final alpha) goes to the
@@ -26,13 +31,30 @@ static const char* QuadVertSrc =
 FRAME_BLOCK
 "uniform sampler1D uPalette;\n"
 "flat out vec4 vColor;\n"
+// stationary pages with equal measures (see stretch.h): the place of a tick in the page, -1 .. 1. the CPU has worked the map
+// out as pieces (start tick, x at the start, x per tick), so this is a pick and one multiply add
+"float stretchX(int t) {\n"
+"    int g = 0;\n"
+"    for (int k = 1; k < uStretch.x; k++) if (t >= uPieceT[k].x) g = k;\n"
+"    return uPieceF[g].x + float(t - uPieceT[g].x) * uPieceF[g].y;\n"
+"}\n"
 "void main() {\n"
 "    int endTick = aEndTick > 0 ? aEndTick : uViewEnd;\n"
 "    bool isEnd = (uint(gl_VertexID) & 1u) != 0u;\n"
 "    bool isTop = ((uint(gl_VertexID) >> 1) & 1u) != 0u;\n"
-"    float x = float((bool(isEnd)? endTick : aStartTick) - uViewStart) * uMetrics.x - 1.0;\n"
-"    float y = uMetrics.y + float(((aPackedData >> 8) & 0xFFu) + uint(isTop)) * uMetrics.z;\n"
-"    vec3 color = texelFetch(uPalette, int((aPackedData >> 16) & 0xFFu), 0).rgb;\n"
+"    int t = isEnd ? endTick : aStartTick;\n"
+"    float x = (uStretch.x > 0) ? stretchX(t) : float(t - uViewStart) * uMetrics.x - 1.0;\n"
+"    uint chan = (aPackedData >> 16) & 0xFFu;\n"
+"    float shift = uPitch[chan >> 2][chan & 3u];\n" // semitones the channel is bent at the cursor, the whole note moves with it
+// portamento: delta (the top byte, signed) is how many keys the note starts from where it lands. only the note the cursor is in
+// is shifted: all of delta when the cursor reaches its start, less as the cursor goes through the first uGlide ticks, none
+// after. notes ahead of the cursor and the ones behind it are in their own rows, so a line of notes keeps its shape
+"    float g = uGlide[chan >> 2][chan & 3u];\n"
+"    float glide = 0.0;\n"
+"    if (g > 0.0 && uCurrentTick >= aStartTick)\n"
+"        glide = float(int(aPackedData) >> 24) * (1.0 - clamp(float(uCurrentTick - aStartTick) / g, 0.0, 1.0));\n"
+"    float y = uMetrics.y + (float(((aPackedData >> 8) & 0xFFu) + uint(isTop)) + shift + glide) * uMetrics.z;\n"
+"    vec3 color = texelFetch(uPalette, int(chan), 0).rgb;\n"
 "    bool lit = uCurrentTick >= aStartTick && uCurrentTick <= endTick;\n"
 "    color = (uGlowEnabled == 1 && lit) ? min(color * 2.0 + 0.1, vec3(1.0)) : color;\n"
 "    float opacity = (uTransparencyEnabled == 1) ? float(((aPackedData & 0xFFu) + 1u)) / 128.0 : 1.0;\n"

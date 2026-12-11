@@ -137,6 +137,19 @@ typedef struct
     uint8_t num, den_pow; // numerator, and the denominator as a power of two (2 is a quarter note)
 } TimeSigEvent;
 
+// an event that moves the pitch of a channel: a pitch bend (type 0, value is the 14 bit bend, 8192 is none) or one of the
+// controllers that select and set the registered parameters bend range, fine and coarse tuning (101, 100, 6, 38), and the
+// portamento ones (5 time, 65 on/off, 84 control: the key the next note glides from). type is the controller number, value its data byte. key is track << 4 | channel (track as in trackGroups, 16 bits), seq the order the
+// parser found it in, which is the order of the events of a track at the same tick
+typedef struct
+{
+    int64_t tick;
+    uint32_t key;
+    uint32_t seq;
+    uint16_t value;
+    uint8_t type;
+} BendEvent;
+
 typedef struct 
 {
     int64_t tick;
@@ -152,6 +165,8 @@ extern TrackGroupArr trackGroups;
 extern SysExEvent* sysexArr;
 extern TempoEvent* tempoArr;
 extern TimeSigEvent* timesigArr;
+extern BendEvent* bendArr;   // sorted by tick, pitch bends are rare so all of them are kept
+extern int64_t bendCount;
 extern uint64_t totalnotes;
 extern uint32_t tempoCount;
 extern uint32_t timesigCount;
