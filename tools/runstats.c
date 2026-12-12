@@ -115,7 +115,7 @@ int main(int argc, char** argv)
     LoadMIDI(argv[1]);
     if (!eventArr || activetickcount == 0) { puts("nothing loaded"); return 1; }
     const uint8_t* ev = eventArr;
-    int64_t total = timingArr[activetickcount].event_offset;
+    int64_t total = Timing_OffsetAt(activetickcount);
     uint32_t prevLen = 0;
     if (trackGroups.runs && trackGroups.count > 0)
     {

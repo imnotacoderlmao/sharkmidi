@@ -21,6 +21,63 @@ typedef struct
 #define NOTE_ANCHOR_SHIFT 6
 #define NOTE_ANCHOR_STRIDE (1 << NOTE_ANCHOR_SHIFT)
 
+// ---- the tick groups ----------------------------------------------------------------------------------------
+// the groups (tick, start offset in eventArr) are 16 bytes each as a TickGroup array, and in a file with a billion
+// ticks that is more than the events. so once the merge is done they are kept packed (the parser builds a TickGroup array
+// first and calls Timing_Compact, which frees it): groups in blocks of TIMING_BLOCK, the first of a block as it is in
+// the block tables, the others as the distance from the group before it, tick and offset, each as a LEB128 varint (7 bits
+// per byte, bit 7 set when more follow). a group in a file of constant deltas takes 2 or 3 bytes
+// there is one entry more than there are groups, the end: tick INT64_MAX, offset the size of the stream
+//
+// groups are read through a TimingCursor. it holds one group, Timing_Next steps to the next, Timing_Seek jumps to any
+// (at most TIMING_BLOCK - 1 steps), Timing_FindTick finds a tick. a cursor is only good for what it was made from, a
+// thread can have as many as it likes
+#define TIMING_BLOCK_SHIFT NOTE_ANCHOR_SHIFT // the note anchors are on block starts, so Notes_Before starts from a table
+#define TIMING_BLOCK (1 << TIMING_BLOCK_SHIFT)
+typedef struct
+{
+    const uint8_t* p;   // the varints of the group after idx
+    int64_t idx;
+    int64_t tick;
+    int64_t off;
+} TimingCursor;
+extern uint8_t* tmStream;
+extern int64_t* tmAnchorTick;
+extern int64_t* tmAnchorOff;
+extern uint64_t* tmAnchorPos; // byte position in tmStream of the varints of the group after the block's first
+extern int64_t tmTotalBytes;  // size of the event stream
+
+static inline const uint8_t* tm_get(const uint8_t* p, uint64_t* out)
+{
+    uint64_t v = *p++;
+    if (__builtin_expect(v >= 0x80, 0))
+    {
+        v &= 0x7F;
+        int shift = 7;
+        uint8_t b;
+        do { b = *p++; v |= (uint64_t)(b & 0x7F) << shift; shift += 7; } while (b & 0x80);
+    }
+    *out = v;
+    return p;
+}
+
+static inline void Timing_Next(TimingCursor* c)
+{
+    c->idx++;
+    if (__builtin_expect(!(c->idx & (TIMING_BLOCK - 1)), 0)) // a block start is in the tables
+    {
+        const int64_t b = c->idx >> TIMING_BLOCK_SHIFT;
+        c->tick = tmAnchorTick[b];
+        c->off = tmAnchorOff[b];
+        c->p = tmStream + tmAnchorPos[b];
+        return;
+    }
+    uint64_t dt, doff;
+    c->p = tm_get(tm_get(c->p, &dt), &doff);
+    c->tick += (int64_t)dt;
+    c->off += (int64_t)doff;
+}
+
 // walks the runs in [p, end) of eventArr: RUN is executed once per run, before its events, with the run's status and
 // third byte in st and third, BODY once per event with its note in key (the event is st, key, third, as a midi message)
 #define EV_RUNS(p, end, st, third, key, RUN, BODY)                             \
@@ -158,7 +215,7 @@ typedef struct
 } SysExEvent;
 
 
-extern TickGroup* timingArr;
+extern TickGroup* timingArr; // only while loading, then Timing_Compact frees it and it is NULL
 extern uint64_t* noteAnchor; // noteAnchor[k]: note ons before tick group k * NOTE_ANCHOR_STRIDE
 extern uint8_t* eventArr;
 extern TrackGroupArr trackGroups;
@@ -177,6 +234,17 @@ extern const char* filename;
 extern int filename_len;
 // note ons in the tick groups before idx (the whole file for idx >= activetickcount)
 int64_t Notes_Before(int64_t idx);
+// fills noteAnchor from the finished stream (after Timing_Compact)
+void Notes_BuildAnchors(void);
+// packs timingArr (activetickcount groups and the end entry, set here from totalBytes), frees it
+void Timing_Compact(int64_t totalBytes);
+void Timing_Free(void);
+int Timing_Present(void);
+int64_t Timing_Bytes(void);                               // what the packed groups take
+void Timing_Seek(TimingCursor* c, int64_t idx);           // idx 0 .. activetickcount (the end entry)
+int64_t Timing_FindTick(int64_t tick);                    // first group at or after tick, activetickcount when there is none
+int64_t Timing_OffsetAt(int64_t idx);                     // start offset of group idx, activetickcount is the end of the stream
+TickGroup* Timing_Expand(void);                           // all groups and the end entry as an array of its own (free it), for tools
 int64_t TimeSig_MeasureAt(int64_t tick);
 int64_t TimeSig_MeasureStart(int64_t measure);
 #endif

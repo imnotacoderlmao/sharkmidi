@@ -1,6 +1,14 @@
 #include "midistorage.h"
 #include <stddef.h>
+#include <stdio.h>
+#include <stdlib.h>
 TickGroup* timingArr = NULL;
+uint8_t* tmStream = NULL;
+int64_t* tmAnchorTick = NULL;
+int64_t* tmAnchorOff = NULL;
+uint64_t* tmAnchorPos = NULL;
+int64_t tmTotalBytes = 0;
+static int64_t tmBlocks = 0, tmStreamBytes = 0;
 uint64_t* noteAnchor = NULL;
 uint8_t* eventArr = NULL;
 TrackGroupArr trackGroups = {0};
@@ -296,11 +304,212 @@ void ev_reader_free(EvReader* r)
 }
 #endif
 
+static inline size_t tm_len(uint64_t v)
+{
+    return v ? (size_t)(70 - __builtin_clzll(v)) / 7 : 1; // bits / 7, rounded up
+}
+
+static inline uint8_t* tm_put(uint8_t* p, uint64_t v)
+{
+    while (v >= 0x80) { *p++ = (uint8_t)(v | 0x80); v >>= 7; }
+    *p++ = (uint8_t)v;
+    return p;
+}
+
+void Timing_Compact(int64_t totalBytes)
+{
+    if (timingArr == NULL) return;
+    timingArr[activetickcount] = (TickGroup){INT64_MAX, totalBytes};
+    const int64_t entries = activetickcount + 1;
+    const int64_t blocks = (entries + TIMING_BLOCK - 1) >> TIMING_BLOCK_SHIFT;
+    tmAnchorTick = (int64_t*)malloc((size_t)blocks * sizeof(int64_t));
+    tmAnchorOff = (int64_t*)malloc((size_t)blocks * sizeof(int64_t));
+    tmAnchorPos = (uint64_t*)malloc(((size_t)blocks + 1) * sizeof(uint64_t));
+    if (!tmAnchorTick || !tmAnchorOff || !tmAnchorPos)
+    {
+        // no memory for the tables: keep the groups as they are is not possible for the readers, so this is the end
+        fprintf(stderr, "out of memory for the tick group tables\n");
+        exit(1);
+    }
+    // pass 1: the size of every block (a block's varints are the ones of its groups but the first). then pass 2 writes them,
+    // so the stream is allocated at its exact size and both passes can run on all threads
+    #ifdef _OPENMP
+        #pragma omp parallel for schedule(static)
+    #endif
+    for (int64_t b = 0; b < blocks; b++)
+    {
+        const int64_t first = b << TIMING_BLOCK_SHIFT;
+        const int64_t last = first + TIMING_BLOCK < entries ? first + TIMING_BLOCK : entries;
+        tmAnchorTick[b] = timingArr[first].tick;
+        tmAnchorOff[b] = timingArr[first].event_offset;
+        uint64_t bytes = 0;
+        for (int64_t i = first + 1; i < last; i++)
+            bytes += tm_len((uint64_t)(timingArr[i].tick - timingArr[i - 1].tick)) + tm_len((uint64_t)(timingArr[i].event_offset - timingArr[i - 1].event_offset));
+        tmAnchorPos[b] = bytes; // the size for now, the position below
+    }
+    uint64_t pos = 0;
+    for (int64_t b = 0; b < blocks; b++)
+    {
+        const uint64_t size = tmAnchorPos[b];
+        tmAnchorPos[b] = pos;
+        pos += size;
+    }
+    tmAnchorPos[blocks] = pos;
+    tmStream = (uint8_t*)malloc((size_t)pos + 16); // a decoder never reads past the last varint, the spare bytes are for safety
+    if (!tmStream)
+    {
+        fprintf(stderr, "out of memory for the tick groups\n");
+        exit(1);
+    }
+    #ifdef _OPENMP
+        #pragma omp parallel for schedule(static)
+    #endif
+    for (int64_t b = 0; b < blocks; b++)
+    {
+        const int64_t first = b << TIMING_BLOCK_SHIFT;
+        const int64_t last = first + TIMING_BLOCK < entries ? first + TIMING_BLOCK : entries;
+        uint8_t* p = tmStream + tmAnchorPos[b];
+        for (int64_t i = first + 1; i < last; i++)
+        {
+            p = tm_put(p, (uint64_t)(timingArr[i].tick - timingArr[i - 1].tick));
+            p = tm_put(p, (uint64_t)(timingArr[i].event_offset - timingArr[i - 1].event_offset));
+        }
+    }
+    tmBlocks = blocks;
+    tmStreamBytes = (int64_t)pos;
+    tmTotalBytes = totalBytes;
+    free(timingArr);
+    timingArr = NULL;
+}
+
+void Timing_Free(void)
+{
+    free(timingArr);
+    free(tmStream);
+    free(tmAnchorTick);
+    free(tmAnchorOff);
+    free(tmAnchorPos);
+    timingArr = NULL;
+    tmStream = NULL;
+    tmAnchorTick = tmAnchorOff = NULL;
+    tmAnchorPos = NULL;
+    tmBlocks = tmStreamBytes = tmTotalBytes = 0;
+}
+
+int Timing_Present(void) { return tmStream != NULL; }
+
+int64_t Timing_Bytes(void)
+{
+    return tmStream ? tmStreamBytes + tmBlocks * (int64_t)(2 * sizeof(int64_t) + sizeof(uint64_t)) : 0;
+}
+
+void Timing_Seek(TimingCursor* c, int64_t idx)
+{
+    const int64_t b = idx >> TIMING_BLOCK_SHIFT;
+    c->idx = b << TIMING_BLOCK_SHIFT;
+    c->tick = tmAnchorTick[b];
+    c->off = tmAnchorOff[b];
+    c->p = tmStream + tmAnchorPos[b];
+    while (c->idx < idx)
+        Timing_Next(c);
+}
+
+int64_t Timing_FindTick(int64_t tick)
+{
+    // blocks that start before tick: everything before the last of them is before tick too, so the answer is in that
+    // block or is the start of the next
+    int64_t lo = 0, hi = tmBlocks;
+    while (lo < hi)
+    {
+        const int64_t mid = lo + (hi - lo) / 2;
+        if (tmAnchorTick[mid] < tick) lo = mid + 1; else hi = mid;
+    }
+    if (lo == 0) return 0;
+    TimingCursor c;
+    Timing_Seek(&c, (lo - 1) << TIMING_BLOCK_SHIFT);
+    const int64_t end = lo << TIMING_BLOCK_SHIFT; // the next block's start (or past the entries)
+    while (c.tick < tick && c.idx + 1 < end && c.idx < activetickcount)
+        Timing_Next(&c);
+    if (c.tick >= tick) return c.idx;
+    return end <= activetickcount ? end : activetickcount;
+}
+
+int64_t Timing_OffsetAt(int64_t idx)
+{
+    if (idx >= activetickcount) return tmTotalBytes;
+    TimingCursor c;
+    Timing_Seek(&c, idx);
+    return c.off;
+}
+
+TickGroup* Timing_Expand(void)
+{
+    TickGroup* a = (TickGroup*)malloc((size_t)(activetickcount + 1) * sizeof(TickGroup));
+    if (!a) return NULL;
+    TimingCursor c;
+    Timing_Seek(&c, 0);
+    for (int64_t i = 0; i <= activetickcount; i++)
+    {
+        a[i] = (TickGroup){c.tick, c.off};
+        if (i < activetickcount) Timing_Next(&c);
+    }
+    return a;
+}
+
+// noteAnchor[k]: note ons before tick group k * NOTE_ANCHOR_STRIDE. counted once the stream is complete (the parser does not keep
+// the note ons of every group): a segment of STRIDE groups is whole runs, so it can be walked on its own, and the segments are
+// shared out in contiguous parts so that every thread reads the stream forward (with ZSTD_EVENTS through its own window).
+// needs the packed tick groups (a segment of STRIDE groups is a block of them, whose start offsets are in the tables)
+void Notes_BuildAnchors(void)
+{
+    if (activetickcount <= 0 || noteAnchor == NULL || !Events_Present() || !Timing_Present()) return;
+    const int64_t segs = ((activetickcount - 1) >> NOTE_ANCHOR_SHIFT) + 1;
+    #ifdef _OPENMP
+        #pragma omp parallel
+    #endif
+    {
+        EvReader rd = {0};
+#ifdef ZSTD_EVENTS
+        rd.winBlocks = 8;
+#endif
+        #ifdef _OPENMP
+            #pragma omp for schedule(static)
+        #endif
+        for (int64_t k = 0; k < segs; k++)
+        {
+            const int64_t g1 = (k + 1) << NOTE_ANCHOR_SHIFT;
+            const int64_t from = tmAnchorOff[k];
+            const int64_t to = g1 <= activetickcount ? tmAnchorOff[k + 1] : tmTotalBytes;
+            const uint8_t* b = ev_base(&rd, from, to);
+            const uint8_t* p = b + from;
+            const uint8_t* end = b + to;
+            uint64_t notes = 0;
+            while (p < end) // a run: status, third byte, then one byte per event up to the one with bit 7 set
+            {
+                const uint32_t st = p[0];
+                p += 2;
+                const uint8_t* first = p;
+                while (!(*p++ & 0x80)) {}
+                if ((st & 0xF0) == 0x90) notes += (uint64_t)(p - first);
+            }
+            noteAnchor[k] = notes;
+        }
+        ev_reader_free(&rd);
+    }
+    uint64_t before = 0;
+    for (int64_t k = 0; k < segs; k++)
+    {
+        const uint64_t seg = noteAnchor[k];
+        noteAnchor[k] = before;
+        before += seg;
+    }
+}
+
 int64_t Notes_Before(int64_t idx)
 {
     if (idx >= activetickcount) return (int64_t)totalnotes;
     int64_t notes = (int64_t)noteAnchor[idx >> NOTE_ANCHOR_SHIFT];
-    int64_t from = timingArr[idx & ~(int64_t)(NOTE_ANCHOR_STRIDE - 1)].event_offset, to = timingArr[idx].event_offset;
+    int64_t from = tmAnchorOff[idx >> NOTE_ANCHOR_SHIFT], to = Timing_OffsetAt(idx);
     // the playback thread and the one that draws both ask for this, each has its own reader
     static _Thread_local EvReader rd;
 #ifdef ZSTD_EVENTS

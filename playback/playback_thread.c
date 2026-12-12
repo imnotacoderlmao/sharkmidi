@@ -21,7 +21,7 @@ static _Atomic int64_t pending_skip = 0;
 double spin_margin = DEFAULT_SPIN_US * 1e-6;
 static TempoEvent* g_tempo_cursor = NULL;
 static RollingAvg mnps_avg = {0};
-TickGroup* timing = NULL;
+volatile int64_t timing_idx = 0; // the tick group the playback thread is at, the stats read it
 
 static void wait_for_next_tick(int64_t due)
 {
@@ -146,7 +146,7 @@ void update_playback_stats(double sdt)
 {   
     laststatsupdate = get_time();
 
-    playednotes = Notes_Before(timing - timingArr);
+    playednotes = Notes_Before(timing_idx);
     int64_t delta_notes = playednotes - playednotes2;
     playednotes2 = playednotes;
     
@@ -166,7 +166,7 @@ void stats_thread()
     {
         if (current_clock > maxTick) 
             stopping = 1;
-        playednotes = Notes_Before(timing - timingArr);
+        playednotes = Notes_Before(timing_idx);
         int64_t delta_notes = playednotes - playednotes2;
         playednotes2 = playednotes;
         
@@ -237,7 +237,9 @@ void StartPlayback(int singlethread)
 #ifdef DEDICATED_STATS_THREAD
     spawn_thread(stats_thread_entry, NULL);
 #endif
-    timing = timingArr;
+    TimingCursor timing; // the group that is due next
+    Timing_Seek(&timing, 0);
+    timing_idx = 0;
     g_tempo_cursor = tempoArr;
     SysExEvent* sysex = sysexArr;
     int64_t played = 0;
@@ -247,9 +249,11 @@ void StartPlayback(int singlethread)
         spin_margin = atof(getenv("SHARKMIDI_SPIN_US")) * 1e-6;
     if (!singlethread && !audiothread_entry())
         singlethread = 1;
-    if ((timing + 1)->tick > (tickscale * 5))
+    TimingCursor second = timing; // the group after the first
+    if (activetickcount > 0) Timing_Next(&second);
+    if (activetickcount > 0 && second.tick > (tickscale * 5))
     {
-        tick = (timing + 1)->tick - ppq;
+        tick = second.tick - ppq;
         resync_tempo_cursor();
     }
     while(!stopping)
@@ -257,25 +261,28 @@ void StartPlayback(int singlethread)
         int64_t clock = (int64_t)clock_getTick();
         if (clock < current_clock)
         {
-            while (timing > timingArr && timing->tick > clock)
-                timing--;
-            played = timing->event_offset;
+            int64_t back = Timing_FindTick(clock + 1) - 1; // the last group at or before the clock
+            Timing_Seek(&timing, back > 0 ? back : 0);
+            timing_idx = timing.idx;
+            played = timing.off;
             while (sysex > sysexArr && sysex->tick > clock)
                 sysex--;
             if (!singlethread)
                 Sound_Flush();
         }
-        while (timing->tick <= clock)
+        while (timing.tick <= clock)
         {
-            int64_t count = (timing + 1)->event_offset;
+            const int64_t due = timing.tick;
+            Timing_Next(&timing);
+            int64_t count = timing.off;
             const uint8_t* eventptr = ev_base(&reader, played, count);
             if (!singlethread)
                 Sound_Send(eventptr + played, eventptr + count);
             else
                 EV_RUNS(eventptr + played, eventptr + count, st, third, key, const uint32_t head = st | (third << 16);, KDMAPI_SendDirectData(head | (key << 8)););
             played = count;
-            current_clock = timing->tick;
-            timing++;
+            current_clock = due;
+            timing_idx = timing.idx;
         }
         while (sysex->tick <= clock)
         {
@@ -289,7 +296,7 @@ void StartPlayback(int singlethread)
         if (clock > maxTick) 
             stopping = 1;
 #endif
-        int64_t next = MIN(timing->tick, sysex->tick);
+        int64_t next = MIN(timing.tick, sysex->tick);
         if (clock < next)
             wait_for_next_tick(next);
     }

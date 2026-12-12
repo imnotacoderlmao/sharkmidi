@@ -883,22 +883,7 @@ static int64_t process_run_events(uint8_t* messages, uint32_t track, int64_t cur
 
 static int64_t find_active_tick_idx(int64_t targetTick)
 {
-    int64_t low = 0;
-    int64_t high = (int64_t)activetickcount - 1;
-    int64_t ans = activetickcount;
-
-    while (low <= high)
-    {
-        int64_t mid = low + (high - low) / 2;
-        if (timingArr[mid].tick >= targetTick)
-        {
-            ans = mid;
-            high = mid - 1;
-        }
-        else
-            low = mid + 1;
-    }
-    return ans;
+    return Timing_FindTick(targetTick);
 }
 
 static inline KeyHeader* kb_block(uint32_t track, uint32_t channel)
@@ -925,7 +910,7 @@ static void __attribute__((noinline)) apply_porta(int64_t tick)
 // fresh: the sweep does not go on from the last one, so no note has a key before it
 static void sweep_range(int64_t fromTick, int64_t toTick, int fresh)
 {
-    if (activetickcount == 0 || timingArr == NULL) return;
+    if (activetickcount == 0 || !Timing_Present()) return;
 
     int64_t limit = toTick < maxTick ? toTick : maxTick;
     int bn = batchN;
@@ -939,17 +924,20 @@ static void sweep_range(int64_t fromTick, int64_t toTick, int fresh)
     int64_t idx = find_active_tick_idx(fromTick);
     if (idx >= activetickcount) return;
 
-    int64_t currentOffset = timingArr[idx].event_offset;
+    TimingCursor tc; // the group idx, stepped along with it
+    Timing_Seek(&tc, idx);
+    int64_t currentOffset = tc.off;
     int64_t groupStart = 0; // event offset where run groupIdx starts
     int64_t groupIdx = (trackGroups.runs && trackGroups.count > 0) ? tg_find(&trackGroups, currentOffset, &groupStart) : 0;
 
     while ((groupIdx < trackGroups.count) && (groupStart + trackGroups.runs[groupIdx] <= currentOffset))
         groupStart += trackGroups.runs[groupIdx++];
-    while (idx < activetickcount && timingArr[idx].tick <= limit)
+    while (idx < activetickcount && tc.tick <= limit)
     {
-        int64_t tick = timingArr[idx].tick;
+        int64_t tick = tc.tick;
         if (UNLIKELY(portaNext < bendCount && bendArr[portaNext].tick <= tick)) apply_porta(tick);
-        int64_t nextOffset = timingArr[idx + 1].event_offset;
+        Timing_Next(&tc); // group idx + 1, the end entry for the last
+        int64_t nextOffset = tc.off;
 
         if (trackGroups.runs == NULL || trackGroups.count == 0)
         {
@@ -1089,7 +1077,7 @@ static void draw_cursor(float cursorX, int screenWidth, float yBottom, float yTo
     glUseProgram(0);
 }
 
-int fbWidth = 0, fbHeight = 0, enablepitchbendvisualizations = 0, stretchmeasures = 0;
+int fbWidth = 0, fbHeight = 0, enablepitchbendvisualizations = 0, stretchmeasures = 1;
 static int pitchWasOn;
 void Renderer_Render(int32_t tick, int pad)
 {

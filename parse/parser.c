@@ -30,9 +30,10 @@ typedef struct
 } trackProperties;
 
 // one tick's worth of events in one track, 8 bytes. Count stores the group the way it is usually small: the tick as
-// the distance to the track's previous group, the events (as they take space in eventArr, see Count) and the
-// note-ons in 16 bits each. a group that doesn't fit (count at 0xFFFF marks it) keeps its real values in the
-// track's TrackEsc list instead. once the merge knows where the group goes the same 8 bytes hold its offset
+// the distance to the track's previous group and the events (as they take space in eventArr, see Count) in 32 and
+// 16 bits. a group that doesn't fit (count at 0xFFFF marks it) keeps its real values in the
+// track's TrackEsc list instead. (the note-ons of a group are not kept, noteAnchor is counted from eventArr, see
+// Notes_BuildAnchors) once the merge knows where the group goes the same 8 bytes hold its offset
 // in eventArr, which is what the track parser reads
 #ifndef TT_COUNT_MAX
 #define TT_COUNT_MAX 0xFFFEu // largest count a TrackTick holds, test hook: a small value sends most groups through the escape path
@@ -46,7 +47,6 @@ typedef union
     {
         uint32_t dtick;
         uint16_t count;
-        uint16_t notes;
     };
     int64_t offset;
 } TrackTick;
@@ -54,7 +54,6 @@ typedef struct
 {
     int64_t tick;   // absolute
     uint32_t count;
-    uint32_t notes;
 } TrackEsc;
 
 static uint8_t* filePtr = NULL;
@@ -421,9 +420,9 @@ static int cmp_sysex(const void* a, const void* b)
 #endif
 
 __attribute__((noinline, cold))
-static void tt_esc_push(TrackEsc_arr* a, int64_t tick, uint32_t count, uint32_t notes)
+static void tt_esc_push(TrackEsc_arr* a, int64_t tick, uint32_t count)
 {
-    TrackEsc_arr_push(a, (TrackEsc){tick, count, notes});
+    TrackEsc_arr_push(a, (TrackEsc){tick, count});
 }
 
 // cold path of the group array growth (same policy as TrackTick_arr_push)
@@ -497,11 +496,11 @@ static NOIPA int64_t CountTrackEvents(uint8_t* trackPtr, uint8_t* trackEnd, Trac
         uint64_t dt_ = (uint64_t)(absolutetime - prevtick); \
         if (UNLIKELY(gc_ > TT_COUNT_MAX || dt_ > TT_DT_MAX)) \
         { \
-            tt_esc_push(esc, absolutetime, gc_, notecount); \
-            data[n] = (TrackTick){.dtick = 0, .count = 0xFFFF, .notes = 0}; \
+            tt_esc_push(esc, absolutetime, gc_); \
+            data[n] = (TrackTick){.dtick = 0, .count = 0xFFFF}; \
         } \
         else \
-            data[n] = (TrackTick){.dtick = (uint32_t)dt_, .count = (uint16_t)gc_, .notes = (uint16_t)notecount}; \
+            data[n] = (TrackTick){.dtick = (uint32_t)dt_, .count = (uint16_t)gc_}; \
         n++; \
         prevtick = absolutetime; \
     } while (0)
@@ -522,10 +521,10 @@ static NOIPA int64_t CountTrackEvents(uint8_t* trackPtr, uint8_t* trackEnd, Trac
             uint32_t gcount = count + 2 * runs;
             uint64_t gdt = (uint64_t)(absolutetime - prevtick);
             uint32_t gesc = (gcount > TT_COUNT_MAX) | (gdt > TT_DT_MAX);
-            data[n] = (TrackTick){.dtick = (uint32_t)gdt, .count = (uint16_t)(gesc ? 0xFFFFu : gcount), .notes = (uint16_t)notecount};
+            data[n] = (TrackTick){.dtick = (uint32_t)gdt, .count = (uint16_t)(gesc ? 0xFFFFu : gcount)};
             uint32_t flush = (delta != 0) & (count != 0);
             if (UNLIKELY(flush & gesc))
-                tt_esc_push(esc, absolutetime, gcount, notecount);
+                tt_esc_push(esc, absolutetime, gcount);
             prevtick = flush ? absolutetime : prevtick;
             uint32_t keep = flush - 1;
             n += flush;
@@ -1171,7 +1170,7 @@ static void printparsestatistics(void)
     "       Time Signature(s):  %s\n"
     "       SysEx Events:       %s\n"
     "   Memory Usage:\n"
-    "       Timing:             %s Bytes (24 bytes/entry)\n"
+    "       Timing:             %s Bytes (%.2f bytes/entry)\n"
     "       Events:             %s Bytes (%.2f bytes/event)\n"
     "       Track Index (RLE):  %s Bytes (%s groups)\n"
     "       Total:              %s Bytes\n"
@@ -1201,9 +1200,9 @@ static void printparsestatistics(void)
         AddCommas(fileLen), counttime, AddCommas((totalnotes / counttime)), tickcounttime, AddCommas((maxTick / tickcounttime)), mergetime, AddCommas((maxTick / mergetime)), parsetime,
         AddCommas((totalnotes / parsetime)), AddCommas(ppq), AddCommas(maxTick), AddCommas(activetickcount), AddCommas(trackAmount),
         AddCommas(eventcount), AddCommas(totalnotes), AddCommas(tempoCount - 1), sigs, AddCommas(sysexCount - 1),
-        AddCommas(activetickcount * sizeof(TickGroup)), AddCommas(bytecount), (double)bytecount / (double)(eventcount ? eventcount : 1),
+        AddCommas((uint64_t)Timing_Bytes()), ((double)Timing_Bytes() / (double)activetickcount), AddCommas(bytecount), (double)bytecount / (double)(eventcount ? eventcount : 1),
         AddCommas(trackRLEBytes), AddCommas(trackGroups.runs ? trackGroups.count : 0),
-        AddCommas((activetickcount * sizeof(TickGroup)) + bytecount + trackRLEBytes));
+        AddCommas((uint64_t)Timing_Bytes() + bytecount + trackRLEBytes));
 }
 
 static void printtrace(void)
@@ -1277,7 +1276,7 @@ typedef struct
     const TrackEsc* e;
     TTPos p;
     int64_t tick; // the group tt_next decoded last
-    uint32_t count, notes;
+    uint32_t count;
 } TTIter;
 
 static inline void tt_open(TTIter* it, const TrackTick_arr* h, const TrackEsc_arr* e)
@@ -1287,7 +1286,7 @@ static inline void tt_open(TTIter* it, const TrackTick_arr* h, const TrackEsc_ar
     it->p = (TTPos){0, 0, 0};
 }
 
-// decodes group p.j into tick / count / notes and steps to the next
+// decodes group p.j into tick / count and steps to the next
 static inline __attribute__((always_inline)) void tt_next(TTIter* it)
 {
     TrackTick g = it->d[it->p.j++];
@@ -1296,13 +1295,11 @@ static inline __attribute__((always_inline)) void tt_next(TTIter* it)
         const TrackEsc* e = &it->e[it->p.ei++];
         it->p.tick = e->tick;
         it->count = e->count;
-        it->notes = e->notes;
     }
     else
     {
         it->p.tick += g.dtick;
         it->count = g.count;
-        it->notes = g.notes;
     }
     it->tick = it->p.tick;
 }
@@ -1356,7 +1353,6 @@ typedef struct
     int64_t curtick; // tick of the timing entry being built, -1 before the first
     int64_t out;     // index of that entry
     int64_t offset;  // events emitted so far
-    int64_t notes;   // note-ons emitted so far
     int64_t entry;   // groups emitted so far
 } MergeState;
 
@@ -1381,7 +1377,7 @@ static void tg_drop(const char* why)
     trackGroups.count = 0;
 }
 
-static inline void merge_emit(MergeState* m, int64_t tick, uint32_t count, uint32_t notes, TrackTick* slot, uint32_t track, int fill)
+static inline void merge_emit(MergeState* m, int64_t tick, uint32_t count, TrackTick* slot, uint32_t track, int fill)
 {
     if (tick != m->curtick)
     {
@@ -1390,8 +1386,6 @@ static inline void merge_emit(MergeState* m, int64_t tick, uint32_t count, uint3
         if (fill)
         {
             timingArr[m->out] = (TickGroup){.tick = m->curtick, .event_offset = m->offset};
-            if ((m->out & (NOTE_ANCHOR_STRIDE - 1)) == 0)
-                noteAnchor[m->out >> NOTE_ANCHOR_SHIFT] = (uint64_t)m->notes;
         }
     }
     if (fill)
@@ -1401,7 +1395,6 @@ static inline void merge_emit(MergeState* m, int64_t tick, uint32_t count, uint3
         slot->offset = m->offset; // the track parser reads its write position from here
         shape_add(&g_shape[track], m->offset, count);
     }
-    m->notes += notes;
     m->offset += count;
     m->entry++;
 }
@@ -1429,7 +1422,7 @@ static int64_t merge_timing(TrackTick_arr* hist, int32_t tracks, int fill)
     {
         uint32_t t = heap[0].track;
         TTIter* it = &its[t];
-        merge_emit(&m, it->tick, it->count, it->notes, &hist[t].data[it->p.j - 1], t, fill);
+        merge_emit(&m, it->tick, it->count, &hist[t].data[it->p.j - 1], t, fill);
         if (it->p.j < hist[t].count)
         {
             tt_next(it);
@@ -1445,7 +1438,7 @@ static int64_t merge_timing(TrackTick_arr* hist, int32_t tracks, int fill)
         TTIter* it = &its[t];
         for (;;)
         {
-            merge_emit(&m, it->tick, it->count, it->notes, &hist[t].data[it->p.j - 1], t, fill);
+            merge_emit(&m, it->tick, it->count, &hist[t].data[it->p.j - 1], t, fill);
             if (it->p.j >= hist[t].count) break;
             tt_next(it);
         }
@@ -1590,7 +1583,7 @@ static int merge_by_rank(TrackTick_arr* hist, int32_t tracks, const uint64_t* bi
 
     TR_LAP(rank_bounds, trm);
 
-    // pass 1: what lands on each tick (events, notes and, for the track index, groups)
+    // pass 1: what lands on each tick (events and, for the track index, groups)
     #ifdef _OPENMP
         #pragma omp parallel for schedule(dynamic, 1)
     #endif
@@ -1607,22 +1600,15 @@ static int merge_by_rank(TrackTick_arr* hist, int32_t tracks, const uint64_t* bi
                 int64_t r = tick_rank(bits, wprefix, it.tick);
                 timingArr[r].tick = it.tick;
                 timingArr[r].event_offset += it.count; // totals for now, turned into start offsets below
-                noteAnchor[r >> NOTE_ANCHOR_SHIFT] += it.notes; // notes of the segment for now, turned into notes before it below
                 if (ecur) ecur[r]++;
             }
         }
 
     TR_LAP(rank_pass1, trm);
 
-    // prefix sums: start offset of each tick in eventArr, notes before each anchor, first group index on each tick
-    int64_t events = 0, notes = 0;
+    // prefix sums: start offset of each tick in eventArr, first group index on each tick
+    int64_t events = 0;
     uint32_t groups = 0;
-    for (int64_t k = 0; k <= (distinct - 1) >> NOTE_ANCHOR_SHIFT; k++)
-    {
-        int64_t segnotes = (int64_t)noteAnchor[k];
-        noteAnchor[k] = (uint64_t)notes;
-        notes += segnotes;
-    }
     for (int64_t r = 0; r < distinct; r++)
     {
         int64_t tickevents = timingArr[r].event_offset;
@@ -1851,6 +1837,7 @@ int LoadMIDI(const char* filepath)
         compact_offsets(&histogram[i], &startOffsets[i], &wide[i], &cps[i], i);
     TR_LAP(compact, trmark);
 
+    Timing_Compact((int64_t)bytecount); // the groups are packed from here on (the merge is the last to need them as an array)
     updatestatsandprint("creating main event array\n");
     eventArr = calloc(bytecount + 8, 1); // 8 spare bytes: nothing reads them, they keep a decoder's lookahead inside the allocation
 #ifdef ZSTD_EVENTS
@@ -1900,7 +1887,7 @@ int LoadMIDI(const char* filepath)
         puts("the events stay raw"); // Events_Begin had no memory for the block table, ev_base reads the raw stream then
 #endif
     updatestatsandprint("\nfinalizing events and sorting metadata\n");
-    timingArr[activetickcount] = (TickGroup){INT64_MAX, (int64_t)bytecount};
+    Notes_BuildAnchors();
     TempoEvent tev = {INT64_MAX, 500000};
     TempoEvent_arr_push(&tempos, tev);
     SysExEvent sex = {.tick = INT64_MAX};
@@ -1958,7 +1945,7 @@ void UnloadMIDI(void)
     SysExEvent_arr_free(&sysexs);
     free(eventArr);
     Events_Free();
-    free(timingArr);
+    Timing_Free();
     free(noteAnchor);
     // trackcolors can be toggled between load and unload, so key off the pointer
     free(trackGroups.runs);

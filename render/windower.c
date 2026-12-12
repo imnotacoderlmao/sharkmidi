@@ -143,8 +143,6 @@ static void key_callback(GLFWwindow* w, int key, int scancode, int action, int m
             Sound_Init(singlethread);   
         if (key == GLFW_KEY_P)
             enablepitchbendvisualizations = !enablepitchbendvisualizations;
-        if (key == GLFW_KEY_M)
-            stretchmeasures = !stretchmeasures;
         if (key == GLFW_KEY_R)
             stopping = 1;
         if (key == GLFW_KEY_G)

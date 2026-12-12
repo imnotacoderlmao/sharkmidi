@@ -15,7 +15,7 @@ extern int EnableGlow;
 extern int EnableTransparency;
 extern int stationarynotes;
 extern int enablepitchbendvisualizations;
-extern int stretchmeasures; // stationary pages: every measure of the page is as wide as the others, whatever its time signature
+//extern int stretchmeasures; // stationary pages: every measure of the page is as wide as the others, whatever its time signature
 extern float PortamentoSeconds; // glide time of portamento time (CC 5) 127, it grows with the square of the value
 extern float BendRange; // semitones of a full pitch bend until the file says otherwise
 extern int StationaryBars; // measures per page in stationary mode
