@@ -105,6 +105,11 @@ static void key_callback(GLFWwindow* w, int key, int scancode, int action, int m
             EnableTransparency = !EnableTransparency;
             EnableTransparency? glEnable(GL_BLEND) : glDisable(GL_BLEND);
         }
+        if (key == GLFW_KEY_F)
+        {
+            DirtyRects = !DirtyRects;
+            printf("dirty rects are now %s.\n", DirtyRects ? "ON" : "OFF");
+        }
         if (key == GLFW_KEY_C)
         {
             trackcolors = !trackcolors;
@@ -143,6 +148,8 @@ static void key_callback(GLFWwindow* w, int key, int scancode, int action, int m
             Sound_Init(singlethread);   
         if (key == GLFW_KEY_P)
             enablepitchbendvisualizations = !enablepitchbendvisualizations;
+        if (key == GLFW_KEY_M)
+            stretchmeasures = !stretchmeasures;
         if (key == GLFW_KEY_R)
             stopping = 1;
         if (key == GLFW_KEY_G)
