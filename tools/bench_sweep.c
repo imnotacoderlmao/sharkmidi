@@ -12,10 +12,20 @@
 #include <sys/wait.h>
 #include "../render/renderer.h"
 static int64_t (*runfn)(uint8_t*, uint32_t, int64_t, int64_t, int64_t, int*);
-#include "tools/.bench/renderer_h.c"   // renderer.c with process_run_events renamed, see bench_sweep.sh
+#ifndef BENCH_RENDERER
+#define BENCH_RENDERER "tools/.bench/renderer_h.c"
+#endif
+#include BENCH_RENDERER   // renderer.c with process_run_events renamed, see bench_sweep.sh
 #include "playback/playback_thread.h"
+// the key block pointer of a (track, status): renderer.c before the Chan fold has kbTab, after it chans[].kb (bench_sweep.sh sets LEGACY_KBTAB)
+#ifdef LEGACY_KBTAB
+#define KB_SLOT(track, st) (&kbTab[((int64_t)(track) << 4) | ((st) & 0x0F)])
+#else
+#define KB_SLOT(track, st) (&chans[((int64_t)(track) << 4) | ((st) & 0x0F)].kb)
+#endif
 #define LIKELY(x) __builtin_expect(!!(x), 1)
 int64_t playednotes = 0, notespersec = 0;
+double tick, delta, tickscale, bpm = 120, spin_margin, laststatsupdate; // the rest of the playback_thread.h globals, draw_notes reads bpm
 void Playback_StopAndWait(void) {}
 
 static uint64_t sink, ck, uck; static int verify;
@@ -48,7 +58,7 @@ static int64_t v_count(uint8_t* m, uint32_t track, int64_t cur, int64_t runEnd, 
     if (UNLIKELY(track >= (uint64_t)kbTracks)) kb_grow(track);
     uint32_t z = 0;
     EV_RUNS(m + cur, m + runEnd, st, third, key,
-        KeyHeader** slot = &kbTab[((int64_t)track << 4) | (st & 0x0F)];
+        KeyHeader** slot = KB_SLOT(track, st);
         KeyHeader* kb = *slot; if (UNLIKELY(!kb)) kb = *slot = kb_alloc();
         const uint32_t hi = st & 0xF0; (void)third;
         ,
@@ -68,7 +78,7 @@ static int64_t v_spec(uint8_t* m, uint32_t track, int64_t cur, int64_t runEnd, i
     {
         const uint32_t st = p[0], third = p[1];
         p += 2;
-        KeyHeader** slot = &kbTab[((int64_t)track << 4) | (st & 0x0F)];
+        KeyHeader** slot = KB_SLOT(track, st);
         KeyHeader* kb = *slot;
         if (UNLIKELY(!kb)) kb = *slot = kb_alloc();
         const uint32_t hi = st & 0xF0;
@@ -238,7 +248,7 @@ static int64_t v_nib(uint8_t* m, uint32_t track, int64_t cur, int64_t runEnd, in
     {
         const uint32_t st = p[0], third = p[1];
         p += 2;
-        KeyHeader** slot = &kbTab[((int64_t)track << 4) | (st & 0x0F)];
+        KeyHeader** slot = KB_SLOT(track, st);
         KeyHeader* kb = *slot;
         if (UNLIKELY(!kb)) kb = *slot = kb_alloc();
         const uint32_t hi = st & 0xF0;
@@ -303,7 +313,7 @@ static void sweep_all(int64_t chunk, uint64_t* pcOut)
     uint64_t pc = 0;
     for (int64_t from = 0; from <= maxTick; from += chunk)
     {
-        sweep_range(from == 0 ? 0 : from, from + chunk - 1 < maxTick ? from + chunk - 1 : maxTick);
+        sweep_range(from == 0 ? 0 : from, from + chunk - 1 < maxTick ? from + chunk - 1 : maxTick, from == 0);
         if (verify) for (int64_t i = 0; i < patchN; i++) { pc = pc * 1000003u + patches[i].note * 31u + patches[i].end; uck += MIXEND(patches[i].end); }
         patchN = 0;
     }
@@ -341,12 +351,19 @@ int main(int argc, char** argv)
     batch = malloc(BATCH_NOTES * sizeof(RenderNote));
     freeQ = malloc(MAX_POOL_PAGES * sizeof(int));
     poolPages = MAX_POOL_PAGES;           // pages are never released here, so the pool must hold every note
-    int64_t evbytes = timingArr[activetickcount].event_offset;
+    int64_t evbytes = Timing_OffsetAt(activetickcount);
     uint64_t evs = 0; EV_RUNS(eventArr, eventArr + evbytes, st, third, key, (void)st; (void)third;, { evs++; (void)key; });
     printf("\nsweeping %lu events (%ld event bytes) in chunks of %ld ticks, %d reps, best time reported\n", (unsigned long)evs, (long)evbytes, (long)chunk, reps);
     V vs[] = {{"current code", process_run_events_orig}, {"decode only (floor)", v_decode}, {"decode + key count only", v_count}, {"split by status + inline close", v_spec}};
     uint64_t ref_ck = 0, ref_pc = 0, ref_head = 0, ref_uck = 0;
-    for (int vi = 0; vi < 4; vi++)
+#ifdef DONT_OVERLAP_REMOVE
+    const int nv = 3; // v_spec hardcodes the merging of overlapping note ons, so it is left out
+    puts("mode: dont_overlap_remove (every note on is a note)");
+#else
+    const int nv = 4;
+    puts("mode: overlapping note ons are merged");
+#endif
+    for (int vi = 0; vi < nv; vi++)
     {
         runfn = vs[vi].fn;
         double best = 1e9;
@@ -368,6 +385,9 @@ int main(int argc, char** argv)
         printf("%-32s %9.1f ms   %5.2f ns/event\n", vs[vi].name, best * 1e3, best * 1e9 / evs);
     }
 
+#ifndef BENCH_LAYOUTS
+    (void)sink; return 0; // the layout experiments below read timingArr, which Timing_Compact frees after loading: build with -DBENCH_LAYOUTS to try (needs porting)
+#endif
     // ---- layouts ----
     uint8_t* oEv = eventArr; TickGroup* oTim = timingArr; uint32_t* oRuns = trackGroups.runs; int64_t* oAnch = trackGroups.anchors;
     if (!oRuns || trackGroups.count == 0) { puts("no track index, layouts skipped"); return 0; }

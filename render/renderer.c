@@ -5,6 +5,7 @@
 #include "../parse/midistorage.h"
 #include "../parse/parser.h"
 #include <stdint.h>
+#include <inttypes.h>
 #include <stdlib.h>
 #include <string.h>
 #include <stdio.h>
@@ -122,22 +123,24 @@ static int cacheValid;       // the picture the dirty rects keep is of the frame
 
 // overlap tracking: every (track, channel) that plays gets a block of 128 key headers, so notes of different tracks
 // or channels never share a header. a block is made when its (track, channel) first plays, from chunks of KB_CHUNK
-// blocks, and kbTab, indexed by track << 4 | channel, finds it. only the track table and the used blocks cost memory
+// blocks, and chans, indexed by track << 4 | channel, finds it. only the track table and the used blocks cost memory
 #define KB_CHUNK 1024
 typedef struct
 { 
     void* base; 
     KeyHeader* blocks; 
 } KbChunk;
-static KeyHeader** kbTab;
-// the key of the last note on of every (track, channel), indexed like kbTab (0xFF: none), and the key CC 84 named for the next
-// note (0xFF: none): a note keeps the distance from there to its own key in the top byte of PackedData, for the portamento
-static uint8_t* lastKey;
-static uint8_t* srcKey;
+// per (track, channel), indexed by track << 4 | channel: its key block, the key of its last note on (0xFF: none), and the key
+// CC 84 named for the next note (0xFF: none): a note keeps the distance from there to its own key in the top byte of
+// PackedData, for the portamento
+typedef struct
+{
+    KeyHeader* kb;
+    uint8_t last, src;
+} Chan;
+static Chan* chans;
 static int64_t portaNext; // the first event of bendArr the sweep has not looked at
-static int64_t kbTracks;     // tracks kbTab has room for
-#define MAX_RANK 4095         // tracks above this share the last rank when notes start on the same tick
-static uint32_t maxTrackSeen; // highest track (capped at MAX_RANK) a sweep has met
+static int64_t kbTracks;     // tracks chans has room for
 static KbChunk* kbChunks;
 static int kbChunkCount, kbChunkCap;
 static int kbUsed;           // blocks used in the last chunk
@@ -214,15 +217,11 @@ static void kb_release(void)
     for (int i = 0; i < kbChunkCount; i++)
         free(kbChunks[i].base);
     free(kbChunks);
-    free(kbTab);
-    free(lastKey);
-    free(srcKey);
-    lastKey = srcKey = NULL;
+    free(chans);
     kbChunks = NULL;
-    kbTab = NULL;
+    chans = NULL;
     kbChunkCount = kbChunkCap = kbUsed = 0;
     kbTracks = 0;
-    maxTrackSeen = 0;
 #ifdef DONT_OVERLAP_REMOVE
     free(stSlot);
     free(stNext);
@@ -263,12 +262,9 @@ static void kb_grow(uint32_t track)
 {
     int64_t n = kbTracks ? kbTracks : 16;
     while (n <= (int64_t)track) n *= 2;
-    kbTab = realloc(kbTab, (size_t)n * 16 * sizeof(KeyHeader*));
-    memset(kbTab + kbTracks * 16, 0, (size_t)(n - kbTracks) * 16 * sizeof(KeyHeader*));
-    lastKey = realloc(lastKey, (size_t)n * 16);
-    srcKey = realloc(srcKey, (size_t)n * 16);
-    memset(lastKey + kbTracks * 16, 0xFF, (size_t)(n - kbTracks) * 16);
-    memset(srcKey + kbTracks * 16, 0xFF, (size_t)(n - kbTracks) * 16);
+    chans = realloc(chans, (size_t)n * 16 * sizeof(Chan));
+    for (int64_t i = kbTracks * 16; i < n * 16; i++)
+        chans[i] = (Chan){NULL, 0xFF, 0xFF};
     kbTracks = n;
 }
 
@@ -484,7 +480,7 @@ static int pool_resize(int newPages, int keep)
     int maxpages = maxNoteTexels / PAGE_NOTES;
     if ((int64_t)(poolPages * PAGE_NOTES) >= maxNoteTexels) // a note is a texel of the end buffer's image, more would not be reachable
     {
-        printf("resize attempt exceeded more than MaxNoteTexels! (%d) attempted resize to %ld", maxNoteTexels, (int64_t)(newPages * PAGE_NOTES));
+        printf("resize attempt exceeded more than MaxNoteTexels! (%d) attempted resize to %" PRId64 "\n", maxNoteTexels, (int64_t)newPages * PAGE_NOTES);
         return 0;
     }
     newPages = MIN(newPages, maxpages);
@@ -810,32 +806,9 @@ static void __attribute__((noinline)) close_note(uint32_t slot32, int64_t tick, 
         patch_add((uint32_t)((int64_t)p->phys * PAGE_NOTES + (slot & PAGE_MASK)), end);
 }
 
-static inline __attribute__((always_inline))
-void process_one_event(KeyHeader* k, uint32_t statusHigh, uint32_t key, uint32_t velocity, uint32_t color, int64_t tick, int* bn)
-{
-    if (statusHigh == 0x90)
-    {
-        if (key_on(k, (uint32_t)noteHead))
-        {
-            if (UNLIKELY((noteHead & PAGE_MASK) == 0)) { page_push(bn); pages[pageHi - 1].first = (int32_t)tick; }
-            pages[pageHi - 1].open++;
-            noteHead++;
-            batch[(*bn)++] = (RenderNote){.StartTick = (int32_t)tick, .EndTick = 0, .PackedData = (color << 16) | (key << 8) | velocity};
-            if (UNLIKELY(*bn == BATCH_NOTES)) batch_full(bn);
-        }
-    }
-    else if (statusHigh == 0x80)
-    {
-        uint32_t slot;
-        if (key_off(k, &slot))
-            close_note(slot, tick, *bn);
-    }
-}
-
 // [currentOffset, runEnd) are whole runs of eventArr (see midistorage.h), offsets are in bytes, all of one track.
 // a run has one status, so its channel, and with it the key block, is looked up once per run, and the loop is chosen by
-// the status: note ons, note offs, and everything else is skipped. it does what process_one_event does (that one is
-// still used where the events do not come from a run), but bn and the note counter stay in registers inside the loop,
+// the status: note ons, note offs, and everything else is skipped. bn and the note counter stay in registers inside the loop,
 // and the note off of a note that is still in the batch is finished here instead of in close_note. the colour only has
 // room for 16 tracks (the palette), so tracks past that repeat colours, but never share key headers
 static int64_t process_run_events(uint8_t* messages, uint32_t track, int64_t currentOffset, int64_t runEnd, int64_t tick, int* bnp)
@@ -849,15 +822,14 @@ static int64_t process_run_events(uint8_t* messages, uint32_t track, int64_t cur
     {
         const uint32_t st = p[0], third = p[1];
         p += 2;
-        KeyHeader** slot = &kbTab[((int64_t)track << 4) | (st & 0x0F)];
-        KeyHeader* kb = *slot;
-        if (UNLIKELY(!kb)) kb = *slot = kb_alloc();
+        Chan* ch = &chans[((int64_t)track << 4) | (st & 0x0F)];
+        KeyHeader* kb = ch->kb;
+        if (UNLIKELY(!kb)) kb = ch->kb = kb_alloc();
         const uint32_t statusHigh = st & 0xF0;
         uint8_t b;
         if (statusHigh == 0x90)
         {
             const uint32_t packed = ((((track & 15) << 4) | (st & 0x0F)) << 16) | third;
-            const int64_t ci = ((int64_t)track << 4) | (st & 0x0F);
             do {
                 b = *p++;
                 const uint32_t key = b & 0x7F;
@@ -866,10 +838,10 @@ static int64_t process_run_events(uint8_t* messages, uint32_t track, int64_t cur
                     if (UNLIKELY((noteHead & PAGE_MASK) == 0)) { *bnp = bn; page_push(bnp); bn = *bnp; pages[pageHi - 1].first = (int32_t)tick; }
                     pages[pageHi - 1].open++;
                     noteHead++;
-                    const uint32_t from = srcKey[ci] != 0xFF ? srcKey[ci] : lastKey[ci]; // CC 84 first
+                    const uint32_t from = ch->src != 0xFF ? ch->src : ch->last; // CC 84 first
                     const uint32_t glide = from == 0xFF ? 0 : (uint32_t)(uint8_t)(int8_t)((int)from - (int)key);
-                    srcKey[ci] = 0xFF;
-                    lastKey[ci] = (uint8_t)key;
+                    ch->src = 0xFF;
+                    ch->last = (uint8_t)key;
                     batch[bn++] = (RenderNote){.StartTick = (int32_t)tick, .EndTick = 0, .PackedData = packed | (key << 8) | (glide << 24)};
                     if (UNLIKELY(bn == BATCH_NOTES)) { *bnp = bn; batch_full(bnp); bn = *bnp; }
                 }
@@ -904,19 +876,6 @@ static int64_t process_run_events(uint8_t* messages, uint32_t track, int64_t cur
     return runEnd;
 }
 
-static int64_t find_active_tick_idx(int64_t targetTick)
-{
-    return Timing_FindTick(targetTick);
-}
-
-static inline KeyHeader* kb_block(uint32_t track, uint32_t channel)
-{
-    if (UNLIKELY(track >= (uint64_t)kbTracks)) kb_grow(track);
-    KeyHeader** slot = &kbTab[((int64_t)track << 4) | channel];
-    if (UNLIKELY(!*slot)) *slot = kb_alloc();
-    return *slot;
-}
-
 // CC 84 (portamento control) up to tick, in tick order, for the notes of that tick
 static void __attribute__((noinline)) apply_porta(int64_t tick)
 {
@@ -926,7 +885,7 @@ static void __attribute__((noinline)) apply_porta(int64_t tick)
         if (e->type != 84) continue;
         const uint32_t track = trackGroups.runs ? e->key >> 4 : 0;
         if (UNLIKELY(track >= (uint64_t)kbTracks)) kb_grow(track);
-        srcKey[((int64_t)track << 4) | (e->key & 15)] = (uint8_t)e->value;
+        chans[((int64_t)track << 4) | (e->key & 15)].src = (uint8_t)e->value;
     }
 }
 
@@ -939,12 +898,12 @@ static void sweep_range(int64_t fromTick, int64_t toTick, int fresh)
     int bn = batchN;
     if (fresh)
     {
-        if (lastKey) memset(lastKey, 0xFF, (size_t)kbTracks * 16);
-        if (srcKey) memset(srcKey, 0xFF, (size_t)kbTracks * 16);
+        for (int64_t i = 0; i < kbTracks * 16; i++)
+            chans[i].last = chans[i].src = 0xFF;
         portaNext = 0;
     }
 
-    int64_t idx = find_active_tick_idx(fromTick);
+    int64_t idx = Timing_FindTick(fromTick);
     if (idx >= activetickcount) return;
 
     TimingCursor tc; // the group idx, stepped along with it
@@ -1062,8 +1021,6 @@ static void draw_pages(int mode)
             j++, notes += PAGE_NOTES;
         if (j == pageHi - 1) // the newest page is not full
             notes -= PAGE_NOTES - (noteHead - (((pageOrigin + j) << PAGE_SHIFT)));
-        else if (i == pageHi - 1)
-            notes = noteHead - ((pageOrigin + i) << PAGE_SHIFT);
         if (drawBaseLoc >= 0) glUniform1i(drawBaseLoc, (GLint)((int64_t)pages[i].phys * PAGE_NOTES)); // the shader numbers notes by it
         glDrawArraysInstancedBaseInstance(GL_TRIANGLE_STRIP, 0, 4, (GLsizei)notes, (GLuint)((int64_t)pages[i].phys * PAGE_NOTES));
         i = j + 1;
@@ -1222,7 +1179,7 @@ static int ids_ready(void)
 static int64_t lastOriginPx;
 static int stableFrames;     // frames the zoom and the pitch have been as they are
 static int cacheScaled;      // times the picture was resampled for a zoom in since it was drawn: it is not exact then
-static float cachePitch[256], cacheGlide[256];
+static int pitchChanged;     // the pitch or the glide of a channel is not what it was in the frame before
 
 // notes in the pages a draw of this mode takes
 static int64_t count_pages(int mode)
@@ -1363,9 +1320,8 @@ static int draw_notes_cached(int viewStart, int viewEnd, int32_t tick, float yBo
     static const GLuint clearId[4] = { 0, 0, 0, 0 };
     const int targets = useId ? 2 : 1;
     const int hadPicture = cacheValid;
-    // the notes of the picture were drawn with the pitch they had then
-    if (cacheValid && (memcmp(cachePitch, pitchOut, sizeof(pitchOut)) || memcmp(cacheGlide, glideSec, sizeof(glideSec))))
-        cacheValid = 0;
+    // the notes of the picture were drawn with the pitch they had then (the picture is only kept from the frame before)
+    if (pitchChanged) cacheValid = 0;
     // 0: draw all, 1: shift by whole pixels and draw the strip, 2: the picture is as it is, 3: the picture resampled for a small
     // zoom in (a window of fewer ticks), then the strip. [sx0, sx1) of the picture goes to [0, dstEnd), the strip is the rest
     int mode = 0, sx0 = 0, sx1 = 0, dstEnd = 0;
@@ -1463,8 +1419,6 @@ static int draw_notes_cached(int viewStart, int viewEnd, int32_t tick, float yBo
     cacheKey.stretch = stretch;
     cacheOriginPx = originPx;
     cacheNoteHead = noteHead;
-    memcpy(cachePitch, pitchOut, sizeof(pitchOut));
-    memcpy(cacheGlide, glideSec, sizeof(glideSec));
     cacheValid = 1;
     return 1;
 }
@@ -1583,7 +1537,8 @@ void Renderer_Render(int32_t tick, int pad)
     {
         static int prevWT;
         static float prevPitch[256], prevGlide[256];
-        const int moving = WindowTicks != prevWT || memcmp(prevPitch, pitchOut, sizeof(pitchOut)) || memcmp(prevGlide, glideSec, sizeof(glideSec));
+        pitchChanged = memcmp(prevPitch, pitchOut, sizeof(pitchOut)) || memcmp(prevGlide, glideSec, sizeof(glideSec));
+        const int moving = WindowTicks != prevWT || pitchChanged;
         stableFrames = moving ? 0 : (stableFrames < 1000 ? stableFrames + 1 : stableFrames);
         prevWT = WindowTicks;
         memcpy(prevPitch, pitchOut, sizeof(pitchOut));
