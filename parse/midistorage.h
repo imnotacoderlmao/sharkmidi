@@ -98,13 +98,14 @@ static inline void Timing_Next(TimingCursor* c)
         }                                                                      \
     } while (0)
 
-// the track index: one run per (tick, track) group, in event order, covering eventArr back to back. a run is 6
-// bytes, its size in bytes (runs) and the track it belongs to (tracks). its start offset is not stored, it is the
-// sum of the sizes before it, so one anchor (the start offset of every TG_ANCHOR-th run) is kept for random access
+// the track index: one run per (tick, track) group, in event order, covering eventArr back to back. a run is 4 bytes, its
+// size in bytes (runs) and the track it belongs to (tracks). a group that is too big for that is several runs. the start offset of a
+// run is not stored, it is the sum of the sizes before it, so one anchor (the start offset of every TG_ANCHOR-th run) is kept
+// for random access
 #define TG_ANCHOR 64
 typedef struct 
 {
-    uint32_t* runs;
+    uint16_t* runs;
     uint16_t* tracks;
     int64_t* anchors;   // anchors[i] = start offset of run i * TG_ANCHOR
     int64_t count;      // number of runs

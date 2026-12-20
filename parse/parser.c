@@ -29,26 +29,20 @@ typedef struct
     uint32_t length;
 } trackProperties;
 
-// one tick's worth of events in one track, 6 bytes. the scan stores the group the way it is usually small: the tick as
-// the distance to the track's previous group and the size of its events (in bytes, as they are in eventArr) in 32 and
-// 16 bits. a group that doesn't fit (count at 0xFFFF marks it) keeps its real values in the
-// track's TrackEsc list instead. (the note-ons of a group are not kept, noteAnchor is counted from eventArr, see
-// Notes_BuildAnchors)
-#ifndef TT_COUNT_MAX
-#define TT_COUNT_MAX 0xFFFEu // largest count a TrackTick holds, test hook: a small value sends most groups through the escape path
+// one tick's worth of events in one track, 4 bytes: the tick as the distance to the track's previous group, and the size of its
+// events (in bytes, as they are in eventArr). more than fit in a size are several groups of the same tick, the scan sees to that. a
+// distance that doesn't fit is rare, its group has DT_FAR and the tick is in the track's TrackEsc list
+#ifndef DT_FAR
+#define DT_FAR 0xFFFFu   // test hook: a small value sends most distances to the list
 #endif
-#ifndef TT_DT_MAX
-#define TT_DT_MAX 0xFFFFFFFFull // largest tick distance a TrackTick holds
-#endif
-typedef struct __attribute__((packed))
+typedef struct
 {
-    uint32_t dtick;
-    uint16_t count;
+    uint16_t dtick;
+    uint16_t size;
 } TrackTick;
 typedef struct
 {
     int64_t tick;   // absolute
-    uint32_t count;
 } TrackEsc;
 
 static uint8_t* filePtr = NULL;
@@ -313,6 +307,11 @@ static int InitMMF(const char* filepath)
 }
 #endif
 
+// reads the length or delta at *p. the caller's pointer never has its address taken (only a copy's), so it can stay in a register
+#define READ_VARLEN(val, p) do { \
+        val = *p++; \
+        if (val >= 0x80) { uint8_t* at_ = (uint8_t*)p; val = varlen_decode_slow(&(int64_t){val}, &at_); p = at_; } \
+    } while (0)
 static int64_t __attribute__((noinline)) varlen_decode_slow(int64_t* len, uint8_t** trackPtr)
 {
     uint8_t b = *(*trackPtr)++;
@@ -450,9 +449,9 @@ static void finalize_timesigs(void)
 #endif
 
 __attribute__((noinline, cold))
-static void tt_esc_push(TrackEsc_arr* a, int64_t tick, uint32_t count)
+static void tt_esc_push(TrackEsc_arr* a, int64_t tick)
 {
-    TrackEsc_arr_push(a, (TrackEsc){tick, count});
+    TrackEsc_arr_push(a, (TrackEsc){tick});
 }
 
 // peeks at the next event and says whether it is a plain channel event with a 1 or 2 byte delta,
@@ -491,9 +490,15 @@ static inline __attribute__((always_inline)) uint32_t rsb_key(uint32_t st, uint3
 // ---- the scan ------------------------------------------------------------------------------------------------------
 // reads one track, once, front to back: its channel events are encoded into ts->ev, the size and the tick of every group go to
 // ts->groups, and the tempo, time signature, pitch and sysex events to their lists. the file is not needed after it
+// the track is scanned in segments of this many bytes, the room for what comes out is made before each. a group that is bigger than
+// GROUP_SPLIT by then is closed. a segment makes at most 1.5 times its size, so no group gets bigger than 16 bits can say
 #ifndef SCAN_SEG
-#define SCAN_SEG (64 << 10) // the track is scanned in segments of this many bytes, the room for what comes out is made before each
+#define SCAN_SEG (32 << 10)
 #endif
+#ifndef GROUP_SPLIT
+#define GROUP_SPLIT (8 << 10) // test hook: a small value splits many groups
+#endif
+_Static_assert(SCAN_SEG + SCAN_SEG / 2 + GROUP_SPLIT + 64 <= 0xFFFF, "the size of a group has 16 bits");
 
 // room for what the next `in` bytes of the track can become: an event takes at least 2 bytes (a delta, a data byte) and makes at
 // most 3 (status, third byte, note) and one group
@@ -519,7 +524,7 @@ static NOIPA void ScanTrack(const uint8_t* p, const uint8_t* trackEnd, TrackScan
     int64_t abs = 0;                // tick of the open group
     int64_t prevtick = 0;           // tick of the last closed group
     int64_t notes = 0, events = 0;
-    uint8_t prevEvent = 0;
+    uint8_t prevEvent = 0x80;       // data before any status (a corrupt track) is note offs, every status in eventArr has bit 7 set
     uint32_t lastkey = RSB_NOKEY;   // key of the open run, NOKEY while the open group has no events
     uint8_t* out = NULL;            // ts->ev, the next byte goes to out[pos]
     TrackTick* groups = NULL;
@@ -533,9 +538,9 @@ static NOIPA void ScanTrack(const uint8_t* p, const uint8_t* trackEnd, TrackScan
         const uint32_t fl_ = (FLUSH); \
         const int64_t size_ = pos - gstart; \
         const uint64_t dt_ = (uint64_t)(abs - prevtick); \
-        const uint32_t big_ = (size_ > (int64_t)TT_COUNT_MAX) | (dt_ > TT_DT_MAX); \
-        groups[n] = (TrackTick){.dtick = (uint32_t)dt_, .count = (uint16_t)(big_ ? 0xFFFFu : size_)}; \
-        if (UNLIKELY(fl_ & big_)) tt_esc_push(esc, abs, (uint32_t)size_); \
+        const uint32_t far_ = dt_ >= DT_FAR; \
+        groups[n] = (TrackTick){.dtick = (uint16_t)(far_ ? DT_FAR : dt_), .size = (uint16_t)size_}; \
+        if (UNLIKELY(fl_ & far_)) tt_esc_push(esc, abs); \
         n += fl_; \
         prevtick = fl_ ? abs : prevtick; \
         gstart = fl_ ? pos : gstart; \
@@ -566,6 +571,7 @@ static NOIPA void ScanTrack(const uint8_t* p, const uint8_t* trackEnd, TrackScan
             out = ts->ev;
             groups = ts->groups.data;
             if (pos == 0) out[-1] = 0;
+            GROUP_STEP(pos - gstart > GROUP_SPLIT);
         }
         // fast path: plain channel events with a 1 or 2 byte delta. 8 bytes of margin cover every byte it peeks at.
         // anything unusual breaks out BEFORE touching any state, so the generic code below sees the event untouched
@@ -592,17 +598,32 @@ static NOIPA void ScanTrack(const uint8_t* p, const uint8_t* trackEnd, TrackScan
                 bend_push(&ts->bends, abs, trk, st, d1, q[1]); // keeps the ones that move the pitch
             }
             const uint32_t d2 = q[1];
-            notes += ((st & 0xF0) == 0x90) & (d2 != 0);
+            const uint32_t on = ((st & 0xF0) == 0x90) & (d2 != 0);
+            notes += on;
             EMIT(st, d2, d1);
             p = q + 2;
+            // most events only add a key to the run: no delta, the same status (written out or not) and the same velocity. 4 bytes
+            // say all of that at once, what is left to do is to take the key
+            if ((st & 0xE0) != 0x80) continue;
+            const int64_t before = pos;
+            const uint32_t running = d2 << 16, full = st << 8 | d2 << 24;
+            while (segEnd - p >= 8)
+            {
+                uint32_t w;
+                memcpy(&w, p, 4);
+                if ((w & 0x00FF80FF) == running) { out[pos++] = (uint8_t)(w >> 8); p += 3; }
+                else if ((w & 0xFF80FFFF) == full) { out[pos++] = (uint8_t)(w >> 16); p += 4; }
+                else break;
+            }
+            events += pos - before;
+            notes += on ? pos - before : 0;
         }
         if (p >= trackEnd) break;
         if (segEnd < trackEnd && segEnd - p < 8) continue; // the next segment
 
         // generic path: one event, anything goes (tail of the track, meta, sysex, long deltas)
-        int64_t delta = *p++;
-        if (delta >= 0x80)
-            delta = varlen_decode_slow(&delta, (uint8_t**)&p);
+        int64_t delta;
+        READ_VARLEN(delta, p);
         if (delta > 0)
         {
             GROUP_STEP(pos != gstart);
@@ -629,9 +650,8 @@ static NOIPA void ScanTrack(const uint8_t* p, const uint8_t* trackEnd, TrackScan
         else if (st == 0xF1 || st == 0xF3) p += 1;
         else if (st == 0xF0)
         {
-            int64_t size = *p++;
-            if (size >= 0x80)
-                size = varlen_decode_slow(&size, (uint8_t**)&p);
+            int64_t size;
+            READ_VARLEN(size, p);
             if (size > trackEnd - p) break; // a length running past the end of the track is corrupt, nothing there to read
             static const uint8_t sysextoignore[] = {0x7E,0x7F,0x09,0x01,0xF7};
             if (size < (int64_t)sizeof(sysextoignore) || memcmp(p, sysextoignore, sizeof(sysextoignore)) != 0)
@@ -647,9 +667,8 @@ static NOIPA void ScanTrack(const uint8_t* p, const uint8_t* trackEnd, TrackScan
         {
             const uint8_t type = *p++;
             if (type == 0x2F) break;
-            int64_t len = *p++;
-            if (len >= 0x80)
-                len = varlen_decode_slow(&len, (uint8_t**)&p);
+            int64_t len;
+            READ_VARLEN(len, p);
             if (len > trackEnd - p) break; // corrupt
             if (type == 0x51)
             {
@@ -847,7 +866,7 @@ static void printparsestatistics(void)
     if (!timesigCount)
         snprintf(sigs, sizeof(sigs), "4/4");
 
-    uint64_t trackRLEBytes = trackGroups.runs ? trackGroups.count * (sizeof(uint32_t) + sizeof(uint16_t)) + ((trackGroups.count + TG_ANCHOR - 1) / TG_ANCHOR) * sizeof(int64_t) : 0;
+    uint64_t trackRLEBytes = trackGroups.runs ? trackGroups.count * 2 * sizeof(uint16_t) + ((trackGroups.count + TG_ANCHOR - 1) / TG_ANCHOR) * sizeof(int64_t) : 0;
     printf(parsestatistics, filename, 
         AddCommas(fileLen), counttime, AddCommas((totalnotes / counttime)), tickcounttime, AddCommas((maxTick / tickcounttime)), mergetime, AddCommas((maxTick / mergetime)), parsetime,
         AddCommas((totalnotes / parsetime)), AddCommas(ppq), AddCommas(maxTick), AddCommas(activetickcount), AddCommas(trackAmount),
@@ -914,18 +933,10 @@ static inline void tt_open(TTIter* it, const TrackTick_arr* h, const TrackEsc_ar
 // decodes group p.j into tick / count and steps to the next
 static inline __attribute__((always_inline)) void tt_next(TTIter* it)
 {
-    TrackTick g = it->d[it->p.j++];
-    if (UNLIKELY(g.count == 0xFFFF))
-    {
-        const TrackEsc* e = &it->e[it->p.ei++];
-        it->p.tick = e->tick;
-        it->count = e->count;
-    }
-    else
-    {
-        it->p.tick += g.dtick;
-        it->count = g.count;
-    }
+    const TrackTick g = it->d[it->p.j++];
+    if (UNLIKELY(g.dtick == DT_FAR)) it->p.tick = it->e[it->p.ei++].tick;
+    else it->p.tick += g.dtick;
+    it->count = g.size;
     it->tick = it->p.tick;
 }
 
@@ -937,10 +948,10 @@ typedef struct
     int64_t entry;   // groups emitted so far
 } MergeState;
 
-// stores one run of the track index (a track is below 65536, a group is within one track chunk, below 4 GB)
+// stores one run of the track index (a track is below 65536, and so is the size of a group)
 static inline void tg_put(int64_t idx, int64_t offset, uint32_t count, uint32_t track)
 {
-    trackGroups.runs[idx] = count;
+    trackGroups.runs[idx] = (uint16_t)count;
     trackGroups.tracks[idx] = (uint16_t)track;
     if ((idx & (TG_ANCHOR - 1)) == 0)
         trackGroups.anchors[idx / TG_ANCHOR] = offset;
@@ -1012,7 +1023,7 @@ static int64_t merge_timing(TrackTick_arr* hist, int32_t tracks, int fill)
     return m.out + 1;
 }
 
-// distinct tick count without a merge pass: a single track's ticks are strictly increasing, otherwise mark
+// distinct tick count without a merge pass: a single track's ticks only grow, otherwise mark
 // every group's tick in a bitmap and popcount it. returns -1 when the bitmap would be big next to the
 // groups themselves (very sparse, very long files), the caller then counts with the merge instead.
 // the bitmap is handed back through bitsOut (NULL if there is none) because the rank merge needs it
@@ -1023,7 +1034,13 @@ static int64_t count_distinct_ticks(TrackTick_arr* hist, int32_t tracks, int64_t
     for (int32_t t = 0; t < tracks; t++)
         if (hist[t].count > 0) { used++; only = t; }
     if (used == 0) return 0;
-    if (used == 1) return hist[only].count;
+    if (used == 1)
+    {
+        int64_t distinct = 1;
+        for (int64_t j = 1; j < hist[only].count; j++)
+            distinct += hist[only].data[j].dtick != 0; // 0: a tick that took several groups
+        return distinct;
+    }
 
     int64_t words = (maxTick >> 6) + 1;
     if (words * 8 > total_entries * 4) return -1;
@@ -1062,7 +1079,8 @@ static int64_t count_distinct_ticks(TrackTick_arr* hist, int32_t tracks, int64_t
 #ifndef MERGE_RANK_MIN_TRACKS
 #define MERGE_RANK_MIN_TRACKS 8 // below this the heap is shallow and about as fast (measured: break-even at 4, rank wins from 8)
 #endif
-#define RANK_CHUNKS 32
+#define RANK_CHUNKS 128             // ranges, so that what a range writes stays in the cache
+#define RANK_CHUNKS_MANY_TRACKS 32  // with more than 4096 tracks: every track has a position per range
 
 static inline int64_t tick_rank(const uint64_t* bits, const uint32_t* wprefix, int64_t tick)
 {
@@ -1090,16 +1108,15 @@ static int merge_by_rank(TrackTick_arr* hist, int32_t tracks, const uint64_t* bi
 {
     int64_t words = (maxTick >> 6) + 1;
     if (distinct <= 0 || distinct >= UINT32_MAX) return 0;
-    int chunks = distinct >= 4096 ? RANK_CHUNKS : 1;
+    int chunks = distinct < 4096 ? 1 : tracks > 4096 ? RANK_CHUNKS_MANY_TRACKS : RANK_CHUNKS;
     uint32_t* wprefix = malloc((words + 1) * sizeof(uint32_t));
     uint32_t* evcur = calloc(distinct, sizeof(uint32_t));                  // events already placed on each tick
     uint32_t* ecur = calloc(distinct, sizeof(uint32_t)); // next group index on each tick
     int64_t* tickbound = malloc((chunks + 1) * sizeof(int64_t));
-    int64_t* bnd = malloc((size_t)tracks * (chunks + 1) * sizeof(int64_t));
     TTPos* pos = malloc((size_t)tracks * (chunks + 1) * sizeof(TTPos));        // where every (track, range) starts
-    if (!wprefix || !evcur || !ecur || !tickbound || !bnd || !pos)
+    if (!wprefix || !evcur || !ecur || !tickbound || !pos)
     {
-        free(wprefix); free(evcur); free(ecur); free(tickbound); free(bnd); free(pos);
+        free(wprefix); free(evcur); free(ecur); free(tickbound); free(pos);
         return 0;
     }
     uint32_t run = 0;
@@ -1124,9 +1141,7 @@ static int merge_by_rank(TrackTick_arr* hist, int32_t tracks, const uint64_t* bi
         TTIter it;
         tt_open(&it, &hist[t], &g_esc[t]);
         int64_t n = hist[t].count;
-        int64_t* b = &bnd[(size_t)t * (chunks + 1)];
         TTPos* ps = &pos[(size_t)t * (chunks + 1)];
-        b[0] = 0;
         ps[0] = it.p;
         for (int c = 1; c < chunks; c++)
         {
@@ -1136,10 +1151,9 @@ static int merge_by_rank(TrackTick_arr* hist, int32_t tracks, const uint64_t* bi
                 tt_next(&it);
                 if (it.tick >= tickbound[c]) { it.p = save; break; }
             }
-            b[c] = it.p.j;
             ps[c] = it.p;
         }
-        b[chunks] = n;
+        ps[chunks].j = n;
     }
 
 
@@ -1150,11 +1164,11 @@ static int merge_by_rank(TrackTick_arr* hist, int32_t tracks, const uint64_t* bi
     for (int c = 0; c < chunks; c++)
         for (int32_t t = 0; t < tracks; t++)
         {
-            const int64_t* b = &bnd[(size_t)t * (chunks + 1)];
+            const TTPos* ps = &pos[(size_t)t * (chunks + 1) + c];
             TTIter it;
             tt_open(&it, &hist[t], &g_esc[t]);
-            it.p = pos[(size_t)t * (chunks + 1) + c];
-            for (int64_t j = b[c]; j < b[c + 1]; j++)
+            it.p = ps[0];
+            while (it.p.j < ps[1].j)
             {
                 tt_next(&it);
                 int64_t r = tick_rank(bits, wprefix, it.tick);
@@ -1186,11 +1200,11 @@ static int merge_by_rank(TrackTick_arr* hist, int32_t tracks, const uint64_t* bi
     for (int c = 0; c < chunks; c++)
         for (int32_t t = 0; t < tracks; t++)
         {
-            const int64_t* b = &bnd[(size_t)t * (chunks + 1)];
+            const TTPos* ps = &pos[(size_t)t * (chunks + 1) + c];
             TTIter it;
             tt_open(&it, &hist[t], &g_esc[t]);
-            it.p = pos[(size_t)t * (chunks + 1) + c];
-            for (int64_t j = b[c]; j < b[c + 1]; j++)
+            it.p = ps[0];
+            while (it.p.j < ps[1].j)
             {
                 tt_next(&it);
                 int64_t r = tick_rank(bits, wprefix, it.tick);
@@ -1199,7 +1213,7 @@ static int merge_by_rank(TrackTick_arr* hist, int32_t tracks, const uint64_t* bi
                 tg_put(ecur[r]++, offset, it.count, t);
             }
         }
-    free(wprefix); free(evcur); free(ecur); free(tickbound); free(bnd); free(pos);
+    free(wprefix); free(evcur); free(ecur); free(tickbound); free(pos);
     return 1;
 }
 
@@ -1339,7 +1353,7 @@ int LoadMIDI(const char* filepath)
     timingArr = calloc(activetickcount + 1, sizeof(TickGroup));
     noteAnchor = calloc((size_t)(activetickcount >> NOTE_ANCHOR_SHIFT) + 1, sizeof(uint64_t));
     // the track index is needed to put the events together, also when it is not kept for the track colors
-    trackGroups.runs = malloc((size_t)total_entries * sizeof(uint32_t) + 1);
+    trackGroups.runs = malloc((size_t)total_entries * sizeof(uint16_t) + 1);
     trackGroups.tracks = malloc((size_t)total_entries * sizeof(uint16_t) + 1);
     trackGroups.anchors = malloc((size_t)((total_entries + TG_ANCHOR - 1) / TG_ANCHOR + 1) * sizeof(int64_t));
     trackGroups.count = total_entries;

@@ -2,6 +2,7 @@
 #include <stddef.h>
 #include <stdio.h>
 #include <stdlib.h>
+#include <string.h>
 TickGroup* timingArr = NULL;
 uint8_t* tmStream = NULL;
 int64_t* tmAnchorTick = NULL;
@@ -456,6 +457,65 @@ TickGroup* Timing_Expand(void)
     return a;
 }
 
+// for 64 bytes of the stream, a bit per byte: whether its bit 7 is set (high), and whether it would be a note on as a status (on)
+#ifdef __SSE2__
+#include <emmintrin.h>
+static inline void byte_masks(const uint8_t* p, uint64_t* high, uint64_t* on)
+{
+    *high = *on = 0;
+    for (int i = 0; i < 4; i++)
+    {
+        const __m128i x = _mm_loadu_si128((const __m128i*)(p + 16 * i));
+        const __m128i is = _mm_cmpeq_epi8(_mm_and_si128(x, _mm_set1_epi8((char)0xF0)), _mm_set1_epi8((char)0x90));
+        *high |= (uint64_t)(uint32_t)_mm_movemask_epi8(x) << (16 * i);
+        *on |= (uint64_t)(uint32_t)_mm_movemask_epi8(is) << (16 * i);
+    }
+}
+#else
+static inline void byte_masks(const uint8_t* p, uint64_t* high, uint64_t* on)
+{
+    *high = *on = 0;
+    for (int i = 0; i < 64; i++)
+    {
+        *high |= (uint64_t)(p[i] >> 7) << i;
+        *on |= (uint64_t)((p[i] & 0xF0) == 0x90) << i;
+    }
+}
+#endif
+
+// the note ons in [p, end), which are whole runs. a run ends with a byte that has bit 7 set and starts with one, its status, and nowhere
+// else are there two of those in a row. so the statuses are found 64 bytes at a time, and the notes are the bytes from
+// the status of a note on to the next status that is something else, without the two header bytes of every run
+static int64_t count_note_ons(const uint8_t* p, const uint8_t* end)
+{
+    int64_t notes = 0;
+    uint64_t afterHigh = 1, inside = 0; // of the byte before: it had bit 7 set, it was in a run of note ons
+    for (; p < end; p += 64)
+    {
+        uint8_t tail[64];
+        const uint8_t* from = p;
+        uint64_t valid = ~(uint64_t)0;
+        if (end - p < 64)
+        {
+            memset(tail, 0, sizeof(tail));
+            memcpy(tail, p, (size_t)(end - p));
+            from = tail;
+            valid = ((uint64_t)1 << (end - p)) - 1;
+        }
+        uint64_t high, on;
+        byte_masks(from, &high, &on);
+        const uint64_t status = high & (high << 1 | afterHigh);
+        const uint64_t starts = status & on;
+        const uint64_t open = ~(status & ~on);          // where a run of note ons may go on
+        const uint64_t seeds = starts | (inside & open); // the bytes it goes on from. the carry of the addition takes it up to the next gap
+        const uint64_t in = open & (((seeds + open) ^ open) | seeds);
+        notes += __builtin_popcountll(in & valid) - 2 * __builtin_popcountll(starts);
+        afterHigh = high >> 63;
+        inside = in >> 63;
+    }
+    return notes;
+}
+
 // noteAnchor[k]: note ons before tick group k * NOTE_ANCHOR_STRIDE. counted once the stream is complete (the parser does not keep
 // the note ons of every group): a segment of STRIDE groups is whole runs, so it can be walked on its own, and the segments are
 // shared out in contiguous parts so that every thread reads the stream forward (with ZSTD_EVENTS through its own window).
@@ -481,18 +541,7 @@ void Notes_BuildAnchors(void)
             const int64_t from = tmAnchorOff[k];
             const int64_t to = g1 <= activetickcount ? tmAnchorOff[k + 1] : tmTotalBytes;
             const uint8_t* b = ev_base(&rd, from, to);
-            const uint8_t* p = b + from;
-            const uint8_t* end = b + to;
-            uint64_t notes = 0;
-            while (p < end) // a run: status, third byte, then one byte per event up to the one with bit 7 set
-            {
-                const uint32_t st = p[0];
-                p += 2;
-                const uint8_t* first = p;
-                while (!(*p++ & 0x80)) {}
-                if ((st & 0xF0) == 0x90) notes += (uint64_t)(p - first);
-            }
-            noteAnchor[k] = notes;
+            noteAnchor[k] = (uint64_t)count_note_ons(b + from, b + to);
         }
         ev_reader_free(&rd);
     }
@@ -508,7 +557,7 @@ void Notes_BuildAnchors(void)
 int64_t Notes_Before(int64_t idx)
 {
     if (idx >= activetickcount) return (int64_t)totalnotes;
-    int64_t notes = (int64_t)noteAnchor[idx >> NOTE_ANCHOR_SHIFT];
+    const int64_t notes = (int64_t)noteAnchor[idx >> NOTE_ANCHOR_SHIFT];
     int64_t from = tmAnchorOff[idx >> NOTE_ANCHOR_SHIFT], to = Timing_OffsetAt(idx);
     // the playback thread and the one that draws both ask for this, each has its own reader
     static _Thread_local EvReader rd;
@@ -516,8 +565,5 @@ int64_t Notes_Before(int64_t idx)
     if (rd.winBlocks == 0) rd.winBlocks = 2;
 #endif
     const uint8_t* b = ev_base(&rd, from, to);
-    const uint8_t* p = b + from;
-    const uint8_t* end = b + to;
-    EV_RUNS(p, end, st, third, key, , { notes += (st & 0xF0) == 0x90; (void)third; (void)key; });
-    return notes;
+    return notes + count_note_ons(b + from, b + to);
 }
