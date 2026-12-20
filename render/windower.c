@@ -105,11 +105,6 @@ static void key_callback(GLFWwindow* w, int key, int scancode, int action, int m
             EnableTransparency = !EnableTransparency;
             EnableTransparency? glEnable(GL_BLEND) : glDisable(GL_BLEND);
         }
-        if (key == GLFW_KEY_F)
-        {
-            DirtyRects = !DirtyRects;
-            printf("dirty rects are now %s.\n", DirtyRects ? "ON" : "OFF");
-        }
         if (key == GLFW_KEY_C)
         {
             trackcolors = !trackcolors;
@@ -320,8 +315,10 @@ void Window_Run(const char* filepath)
 
         smoothed_fps = rolling_avg_update(&fpsavg, 1.0 / delta_time, delta_time);
 #ifndef DEDICATED_STATS_THREAD
-        if (!stopping)
-            update_playback_stats(get_time() - laststatsupdate);
+        // 60 times a second like the headless build: it prints to the terminal, which can take longer than drawing the frame
+        const double sincestats = get_time() - laststatsupdate;
+        if (!stopping && sincestats >= onesixtyh)
+            update_playback_stats(sincestats);
 #endif
         if (uivisible)
         {

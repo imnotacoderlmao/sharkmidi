@@ -12,7 +12,7 @@
 int main(int argc, char* argv[])
 {
     char welcome[] = 
-    "========== sharkmidi commit #47 ==========\n"
+    "========== sharkmidi commit #48 ==========\n"
 #ifdef USE_TSC_CLOCK
     "you are using a build of sharkmidi that uses __rdtsc() for time fetches. playback might drift a little.\n"
 #endif
@@ -43,7 +43,6 @@ int main(int argc, char* argv[])
     "   v = toggle fps cap\n"
     "   q = reinitialize synth\n"
     "   p = pitchbend visualization\n"
-    "   f = toggle dirty state since its still in progress\n"
     "   esc = quit\n"
 #else
     "   ctrl+C = quit\n"

@@ -1,6 +1,7 @@
 #ifndef stretch_hdr
 #define stretch_hdr
 #include <stdint.h>
+#include <string.h>
 #include "../parse/midistorage.h"
 // stationary pages with equal measures: a page is StationaryBars measures, and with time signature changes inside it the measures
 // are not equally long in ticks. this maps a tick to its place in the page so that every measure takes the same width. that
@@ -62,5 +63,12 @@ static inline float stretch_x(const Stretch* s, int64_t tick)
     for (int k = 1; k < s->n; k++)
         if (tick >= s->pieceT[k][0]) g = k;
     return s->pieceF[g][0] + (float)(tick - s->pieceT[g][0]) * s->pieceF[g][1];
+}
+
+static inline int stretch_same(const Stretch* a, const Stretch* b)
+{
+    if (a->n != b->n) return 0;
+    if (a->n == 0) return 1;
+    return a->bars == b->bars && memcmp(a->pieceT, b->pieceT, (size_t)a->n * sizeof(a->pieceT[0])) == 0 && memcmp(a->pieceF, b->pieceF, (size_t)a->n * sizeof(a->pieceF[0])) == 0;
 }
 #endif

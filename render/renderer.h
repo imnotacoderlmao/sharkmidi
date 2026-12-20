@@ -13,7 +13,6 @@ extern int WindowTicks;
 extern int NotesDrawnLastFrame;
 extern int EnableGlow;
 extern int EnableTransparency;
-extern int DirtyRects; // keep the picture of the notes and draw only what came into view (see draw_notes_cached)
 extern int stationarynotes;
 extern int enablepitchbendvisualizations;
 extern int stretchmeasures; // stationary pages: every measure of the page is as wide as the others, whatever its time signature

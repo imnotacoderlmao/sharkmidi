@@ -12,7 +12,7 @@
 int64_t playednotes = 0, playednotes2 = 0, notespersec = 0;
 double now = 0.0, last = 0.0, delta = 0.0, tick = 0.0;
 double bpm = 120.0, tickscale = 0.0;
-double laststatsupdate = 0.0, nextstatsupdate = 0.0;
+double laststatsupdate = 0.0;
 volatile int paused = 0, stopping = 1;
 int64_t current_clock = 0;
 static atomic_int playback_running = 0;
@@ -140,8 +140,7 @@ void clock_pause(void)
         paused = 0;
     }
 }
-double sdt = 0.0;
-#ifndef DEDICATED_STATS_THREAD
+
 void update_playback_stats(double sdt)
 {   
     laststatsupdate = get_time();
@@ -159,29 +158,20 @@ void update_playback_stats(double sdt)
         printf(" | %s voices", AddCommas(KDMAPI_GetVoiceCount()));
     fputs("    \r", stdout);
 }
-#else
-void stats_thread()
-{   
+
+#ifdef DEDICATED_STATS_THREAD
+THREAD_FN(stats_thread_entry)
+{
+    (void)arg;
     while (!stopping)
     {
-        if (current_clock > maxTick) 
+        if (current_clock > maxTick)
             stopping = 1;
-        playednotes = Notes_Before(timing_idx);
-        int64_t delta_notes = playednotes - playednotes2;
-        playednotes2 = playednotes;
-        
-        notespersec = rolling_avg_update(&mnps_avg, (double)delta_notes / onesixtyh, onesixtyh);
-        
-        printf("tick: %s / %s | notes: %s / %s (%s/s) | bpm: %.2lf | midi thread: %10s fps",
-            AddCommas(current_clock), AddCommas(maxTick), AddCommas(playednotes), AddCommas(totalnotes),
-            AddCommas(notespersec), bpm, AddCommas(1 / delta));
-        if (voicefetching)
-            printf(" | %s voices", AddCommas(KDMAPI_GetVoiceCount()));
-        fputs("    \r", stdout);
+        update_playback_stats(onesixtyh);
         os_sleep_ms(16);
     }
+    THREAD_DONE;
 }
-THREAD_FN(stats_thread_entry) { stats_thread(); THREAD_DONE; }
 #endif
 
 void SubmitSysEx(SysExEvent sysex)
@@ -291,7 +281,8 @@ void StartPlayback(int singlethread)
         }
         current_clock = clock;
 #ifndef NOT_HEADLESS
-        if((sdt = (now - laststatsupdate)) >= onesixtyh) // this is cursed, i dont like this syntax - Copy
+        const double sdt = now - laststatsupdate;
+        if (sdt >= onesixtyh)
             update_playback_stats(sdt);
         if (clock > maxTick) 
             stopping = 1;
@@ -306,7 +297,7 @@ void StartPlayback(int singlethread)
     AllNotesOFF();
     uint8_t rolandreset[] = {0xF0, 0x41, 0x10, 0x42, 0x12, 0x40, 0x00, 0x7F, 0x00, 0x41, 0xF7};
     SubmitSysEx((SysExEvent){0, 11, rolandreset});    
-    notespersec = 0, notespersec = 0, playednotes = 0, playednotes2 = 0;
+    notespersec = 0, playednotes = 0, playednotes2 = 0;
     puts("\nPlayback finished...");
     ev_reader_free(&reader);
     rolling_avg_clear(&mnps_avg);

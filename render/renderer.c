@@ -2,271 +2,34 @@
 #include <math.h>
 #include "shaders.h"
 #include "stretch.h"
+#include "grid.h"
 #include "../parse/midistorage.h"
 #include "../parse/parser.h"
 #include <stdint.h>
-#include <inttypes.h>
 #include <stdlib.h>
 #include <string.h>
 #include <stdio.h>
 #include "../misc/util.h"
 #include "../playback/playback_thread.h"
-#include "../third_party/conmidi_digit_formatter.h"
 
-typedef struct
-{
-    int32_t StartTick;
-    int32_t EndTick;
-    uint32_t PackedData; // colorIdx:8 << 16 | key:8 << 8 | velocity:8
-} RenderNote;
-
-typedef struct 
-{
-    float uMetrics[3];
-    int32_t uGlowEnabled;
-    int32_t uViewStart;
-    int32_t uViewEnd;
-    int32_t uCurrentTick;
-    int32_t uTransparencyEnabled;
-    float uViewFrac;     // ticks the view starts after uViewStart (dirty rects: the view starts on a whole pixel)
-    float uPad_[3];
-    float uPitch[256];   // semitones, by colour index (track & 15) << 4 | channel; the shader reads it as vec4[64]
-    float uGlide[256];   // portamento glide in ticks, 0 is none, the same index
-    int32_t uStretch[4]; // x: pieces of the page's tick to x map (0: linear), y: measures of the page
-    int32_t uPieceT[STRETCH_PIECES][4];
-    float uPieceF[STRETCH_PIECES][4];
-} FrameUniforms;
-
-// DONT_OVERLAP_REMOVE (make dont_overlap_remove=true): every note on is its own note, nothing is merged or cut. the notes of
-// a key that are open at once are a stack: slot is the newest one (the one the next note off ends), below leads to the
-// older ones, in the node pool at (see st_grow). a key's header is 16 bytes then
-#ifdef DONT_OVERLAP_REMOVE
-typedef struct 
-{ 
-    uint32_t slot;   // while count > 0: the number of the newest open note in the pages (low 32 bits, see close_note)
-    int32_t count;   // open notes of the key
-    uint32_t below;  // node of the next older open note, 0 for none
-    uint32_t pad;
-} KeyHeader;
-#else
-typedef struct 
-{ 
-    uint32_t slot;   // while count > 0: the number of this note in the pages (low 32 bits, see close_note)
-    int32_t count; 
-} KeyHeader;
-#endif
-
+// two ways to draw the notes: from the grid (grid.h), and when channels can be bent one by one, as notes can be between rows then
 #define MAX_WINDOW_TICKS (1 << 27) // keeps viewStart + WindowTicks inside int range
 
-static GLuint quadShader, cursorShader, frameUBO;
-static GLuint quadShaderId, resolveShader; // the dirty rects with glow (see draw_notes_cached), built when first needed
-static int idFailed;
-static GLint uc_cursorX, uc_halfWidth, uc_yBottom, uc_yTop, uc_lineColor;
-static GLuint vao, cursorVAO, vboBuffer, endBuffer, paletteTex;
+int WindowTicks = 2000;
+int NotesDrawnLastFrame = 0;
+int EnableGlow = 1;
+int EnableTransparency = 0;
+int stationarynotes = 0;
+int StationaryBars = 1;
+float PortamentoSeconds = 1.0f;
+float BendRange = 2.0f; // semitones of a full pitch bend until the file sets the bend range (RPN 0)
+int fbWidth = 0, fbHeight = 0, enablepitchbendvisualizations = 0, stretchmeasures = 1;
 
-// the notes are in video memory in pages of PAGE_NOTES, which the CPU only writes to (glBufferSubData). a note goes into the
-// next slot of the newest page when its note on is met, with EndTick 0 (still sounding, the shader draws it to the right
-// edge), so the pages are in start order, and for notes of the same tick in the order of the tracks, which is the order
-// the events are in: drawing them in page order puts the later start on top, no depth needed. the end is filled in when
-// the note off comes: a note still in the batch gets it there, one that is in video memory goes in a patch list that
-// is written a page at a time with transform feedback (flush_patches), so nothing is read back or mapped. a page is freed
-// when none of its notes is sounding and all have ended left of the view, so a stuck note only keeps its own page. free
-// pages are reused oldest first, which keeps the live pages mostly in one piece for the draw
-#ifndef RENDER_RING_MIN
-#define RENDER_RING_MIN (1 << 20)
-#endif
-#define BATCH_NOTES (1 << 16)
-#define PAGE_SHIFT 12
-#define PAGE_NOTES (1 << PAGE_SHIFT)
-#define PAGE_MASK (PAGE_NOTES - 1)
-#define MAX_POOL_PAGES (1 << 17)      // 2^29 notes
-static RenderNote* batch;             // BATCH_NOTES of them, allocated at run time (a static array of this size is stored in the exe on mingw)
-// new notes on their way to video memory, the last batchN notes before noteHead
-static int batchN;
-typedef struct
-{ 
-    int32_t phys, open, maxEnd;
-    int32_t first;      // the start tick of its first note (all its notes start at or after it)
-} PageInfo; // phys -1: freed
-static int closedThisFrame;
-static PageInfo* pages;               // pages[i] is the page numbered pageOrigin + i, entries before pageLo are freed
-static int64_t pageOrigin, pageLo, pageHi, pageCap, livePages;
-static int64_t noteHead;              // number of the next note, a note's page is its number >> PAGE_SHIFT
-static int poolPages;                 // pages the video memory buffer has room for
-static int growFailed;
-static int deferredRingCap = -1;
-static int* freeQ;                    // MAX_POOL_PAGES entries, allocated at run time
-static int freeHead, freeCount;       // free physical pages, oldest first
-static inline void freeq_push(int phys) { freeQ[(freeHead + freeCount++) & (MAX_POOL_PAGES - 1)] = phys; }
-typedef struct
-{ 
-    uint32_t note, end; 
-} Patch; // note: the place of the note in the buffer (physical page * PAGE_NOTES + its slot)
-static Patch* patches;
-static int64_t patchN, patchCap;
-// a note lives in two buffers: vboBuffer has StartTick and PackedData (8 bytes), endBuffer has EndTick (4 bytes), so the
-// image the patches go to has one texel per note and GL_MAX_TEXTURE_BUFFER_SIZE allows 3 times the notes it did with
-// the 12 byte layout (the vertex buffer itself has no such limit)
-// the ends of notes that are already in video memory are written one by one: a point per patch, and its fragment stores the
-// end tick into the note buffer, seen as an image (a buffer texture). the work is the number of patches, not the notes
-// of the pages they are in. the points all go to the one pixel of a 1x1 target, only the store matters. the fragment
-// stage is used since every OpenGL 4.2 has image units there (the vertex stage may have none, Ivy Bridge)
-#define PATCH_CHUNK (1 << 16)
-// the renderer's reader of the event stream (the render thread is the only one that uses it)
-static EvReader evReader;
-static GLuint patchShader, patchVao, patchVbo, noteTex, startTex, patchFbo, patchRb;
-static GLint maxNoteTexels;   // GL_MAX_TEXTURE_BUFFER_SIZE, the pool can not have more notes than this (a note is one texel of the end buffer)
-
-static int paletteUploadPending = 0;
-static void cache_free(void);
-static int cacheValid;       // the picture the dirty rects keep is of the frame before (see draw_notes_cached)
-
-// overlap tracking: every (track, channel) that plays gets a block of 128 key headers, so notes of different tracks
-// or channels never share a header. a block is made when its (track, channel) first plays, from chunks of KB_CHUNK
-// blocks, and chans, indexed by track << 4 | channel, finds it. only the track table and the used blocks cost memory
-#define KB_CHUNK 1024
-typedef struct
-{ 
-    void* base; 
-    KeyHeader* blocks; 
-} KbChunk;
-// per (track, channel), indexed by track << 4 | channel: its key block, the key of its last note on (0xFF: none), and the key
-// CC 84 named for the next note (0xFF: none): a note keeps the distance from there to its own key in the top byte of
-// PackedData, for the portamento
-typedef struct
-{
-    KeyHeader* kb;
-    uint8_t last, src;
-} Chan;
-static Chan* chans;
-static int64_t portaNext; // the first event of bendArr the sweep has not looked at
-static int64_t kbTracks;     // tracks chans has room for
-static KbChunk* kbChunks;
-static int kbChunkCount, kbChunkCap;
-static int kbUsed;           // blocks used in the last chunk
-
-#ifdef DONT_OVERLAP_REMOVE
-// nodes 1.. of the older open notes of the keys: stSlot[n] is the note, stNext[n] the node of the one older than it (0:
-// none). nodes of ended notes go to the free list. a key with no overlapping notes never uses one
-static uint32_t* stSlot;
-static uint32_t* stNext;
-static uint32_t stCap, stTop, stFree;
-
-static void __attribute__((noinline)) st_grow(void)
-{
-    stCap = stCap ? stCap * 2 : (1 << 12);
-    stSlot = (uint32_t*)realloc(stSlot, (size_t)stCap * sizeof(uint32_t));
-    stNext = (uint32_t*)realloc(stNext, (size_t)stCap * sizeof(uint32_t));
-}
-
-// always starts a note: returns 1
-static inline int key_on(KeyHeader* k, uint32_t slot)
-{
-    if (k->count > 0)
-    {
-        uint32_t n;
-        if (stFree) { n = stFree; stFree = stNext[n]; }
-        else { n = ++stTop; if (UNLIKELY(n >= stCap)) st_grow(); }
-        stSlot[n] = k->slot;
-        stNext[n] = k->below;
-        k->below = n;
-    }
-    k->slot = slot;
-    k->count++;
-    return 1;
-}
-
-// the note off ends the newest open note of the key (if there is one), its number goes to *slot
-static inline int key_off(KeyHeader* k, uint32_t* slot)
-{
-    if (k->count <= 0) return 0;
-    *slot = k->slot;
-    if (--k->count > 0)
-    {
-        const uint32_t n = k->below;
-        k->slot = stSlot[n];
-        k->below = stNext[n];
-        stNext[n] = stFree;
-        stFree = n;
-    }
-    return 1;
-}
-#else
-// a note on of a key that is already sounding is not a note, it only counts: the note ends with its last note off.
-// key_on returns 1 when the note on starts a note (slot is its number), key_off when the note off ends one (*slot)
-static inline int key_on(KeyHeader* k, uint32_t slot)
-{
-    if (k->count++ != 0) return 0;
-    k->slot = slot;
-    return 1;
-}
-
-static inline int key_off(KeyHeader* k, uint32_t* slot)
-{
-    if (k->count > 0 && --k->count == 0)
-    {
-        *slot = k->slot;
-        return 1;
-    }
-    return 0;
-}
-#endif
-
-static void kb_release(void)
-{
-    for (int i = 0; i < kbChunkCount; i++)
-        free(kbChunks[i].base);
-    free(kbChunks);
-    free(chans);
-    kbChunks = NULL;
-    chans = NULL;
-    kbChunkCount = kbChunkCap = kbUsed = 0;
-    kbTracks = 0;
-#ifdef DONT_OVERLAP_REMOVE
-    free(stSlot);
-    free(stNext);
-    stSlot = stNext = NULL;
-    stCap = stTop = stFree = 0;
-#endif
-}
-
-// forgets every note, keeps the blocks
-static void kb_zero(void)
-{
-    for (int i = 0; i < kbChunkCount; i++)
-        memset(kbChunks[i].blocks, 0, (i + 1 < kbChunkCount ? KB_CHUNK : kbUsed) * 128 * sizeof(KeyHeader));
-#ifdef DONT_OVERLAP_REMOVE
-    stTop = stFree = 0; // every stack is empty now
-#endif
-}
-
-static KeyHeader* kb_alloc(void)
-{
-    if (kbChunkCount == 0 || kbUsed == KB_CHUNK)
-    {
-        if (kbChunkCount == kbChunkCap)
-        {
-            kbChunkCap = kbChunkCap ? kbChunkCap * 2 : 16;
-            kbChunks = realloc(kbChunks, kbChunkCap * sizeof(KbChunk));
-        }
-        void* base = calloc((size_t)KB_CHUNK * 128 * sizeof(KeyHeader) + 64, 1);
-        kbChunks[kbChunkCount].base = base;
-        kbChunks[kbChunkCount].blocks = (KeyHeader*)(((uintptr_t)base + 63) & ~(uintptr_t)63); // 64 byte aligned: a block is 16 cache lines
-        kbChunkCount++;
-        kbUsed = 0;
-    }
-    return &kbChunks[kbChunkCount - 1].blocks[(size_t)(kbUsed++) * 128];
-}
-
-static void kb_grow(uint32_t track)
-{
-    int64_t n = kbTracks ? kbTracks : 16;
-    while (n <= (int64_t)track) n *= 2;
-    chans = realloc(chans, (size_t)n * 16 * sizeof(Chan));
-    for (int64_t i = kbTracks * 16; i < n * 16; i++)
-        chans[i] = (Chan){NULL, 0xFF, 0xFF};
-    kbTracks = n;
-}
+static GLuint emptyVAO, paletteTex;  // emptyVAO: for draws whose vertex shader makes the vertices
+static int paletteUploadPending = 0, isInitialized = 0;
+static Stretch stretch;      // the page being drawn, n is 0 when it is not stretched
+static int gridValid;        // the grid has the columns of the frame before
+static int notesValid;       // the bent notes are the ones of the frame before. at most one of the two is
 
 // ---- pitch ----------------------------------------------------------------------------------------------------
 // a channel's pitch at the cursor, in semitones: its bend (times the bend range), the fine and coarse tuning. the events come
@@ -344,353 +107,299 @@ static void pitch_apply(const BendEvent* e)
     glideSec[id] = s->portaOn ? (float)(s->portaTime * s->portaTime) / (127.0f * 127.0f) * PortamentoSeconds : 0.0f;
 }
 
-// the shift of every channel at tick
-static void pitch_update(int64_t tick)
+// the shift of every channel at tick. 0: no channel is bent or glides
+static int pitch_update(int64_t tick)
 {
-    if (!pitchSt) return;
+    if (!pitchSt) return 0;
     if (tick < pitchTick) pitch_reset(); // the cursor went back
     pitchTick = tick;
     while (pitchNext < bendCount && bendArr[pitchNext].tick <= tick)
         pitch_apply(&bendArr[pitchNext++]);
+    for (int i = 0; i < 256; i++)
+        if (pitchOut[i] != 0.0f || glideSec[i] > 0.0f) return 1;
+    return 0;
 }
 
-static float pixelsPerTick;
-static Stretch stretch;      // the page being drawn, n is 0 when it is not stretched
-static int lastWindowTicks = -1;
-static int lastSweepEnd = -1;
-static int lastViewStart;
-static int isInitialized = 0;
-
-int WindowTicks = 2000;
-int NotesDrawnLastFrame = 0;
-int EnableGlow = 1;
-int EnableTransparency = 0;
-int stationarynotes = 0;
-int StationaryBars = 1;
-float PortamentoSeconds = 1.0f;
-float BendRange = 2.0f; // semitones of a full pitch bend until the file sets the bend range (RPN 0)
-
-const char* glErrorString(GLenum err) 
+// ---- bent notes ---------------------------------------------------------------------------------------------------------
+// the notes of the view in the order they start, so a later one is drawn on top. they are in memory here, and what changed since the
+// last frame is copied to the same place in the vertex buffer, a chunk at a time. a chunk is not drawn anymore when all its notes ended
+// left of the view, and when there are many of those they are taken out
+typedef struct
 {
-    switch (err) 
-    {
-        case GL_NO_ERROR:                      return "GL_NO_ERROR";
-        case GL_INVALID_ENUM:                  return "GL_INVALID_ENUM";
-        case GL_INVALID_VALUE:                 return "GL_INVALID_VALUE";
-        case GL_INVALID_OPERATION:             return "GL_INVALID_OPERATION";
-        //case GL_STACK_OVERFLOW:                return "GL_STACK_OVERFLOW";
-        //case GL_STACK_UNDERFLOW:               return "GL_STACK_UNDERFLOW";
-        case GL_OUT_OF_MEMORY:                 return "GL_OUT_OF_MEMORY";
-        case GL_INVALID_FRAMEBUFFER_OPERATION: return "GL_INVALID_FRAMEBUFFER_OPERATION";
-        default:                               return "Unknown OpenGL Error";
-    }
+    int32_t start;
+    int32_t end;         // 0: still sounding
+    uint32_t packed;     // keys from where it glides:8 << 24 | colour index:8 << 16 | key:8 << 8 | velocity:8
+} Note;
+#define CHUNK_SHIFT 12
+#define CHUNK_NOTES (1 << CHUNK_SHIFT)
+typedef struct
+{
+    int32_t open;        // notes that still sound
+    int32_t maxEnd;      // the last end of the others
+    int32_t dirty;       // it is not in the buffer as it is here
+} Chunk;
+static Note* notes;
+static uint32_t noteN, noteCap, noteCompactAt;
+static Chunk* chunks;
+static uint32_t noteGpuCap;
+static GLuint noteShader, noteVAO, noteVBO, frameUBO;
+static int64_t portaNext;    // the first event of bendArr the notes have not looked at
+#ifdef DONT_OVERLAP_REMOVE
+static uint32_t* noteBelow;  // the older note of the same key that sounds too. every note on is a note here, and a note off ends the newest
+#endif
+
+typedef struct
+{
+    float uMetrics[3];
+    int32_t uGlowEnabled;
+    int32_t uViewStart;
+    int32_t uViewEnd;
+    int32_t uCurrentTick;
+    int32_t uTransparencyEnabled;
+    float uViewFrac;     // ticks the view starts after uViewStart (it starts on a whole pixel)
+    float uPad_[3];
+    float uPitch[256];   // semitones, by colour index (track & 15) << 4 | channel; the shader reads it as vec4[64]
+    float uGlide[256];   // portamento glide in ticks, 0 is none, the same index
+    int32_t uStretch[4]; // x: pieces of the page's tick to x map (0: linear), y: measures of the page
+    int32_t uPieceT[STRETCH_PIECES][4];
+    float uPieceF[STRETCH_PIECES][4];
+} FrameUniforms;
+
+static void __attribute__((noinline)) notes_grow(void)
+{
+    noteCap = noteCap ? noteCap * 2 : 1 << 16;
+    notes = (Note*)realloc(notes, (size_t)noteCap * sizeof(Note));
+    chunks = (Chunk*)realloc(chunks, (noteCap >> CHUNK_SHIFT) * sizeof(Chunk));
+#ifdef DONT_OVERLAP_REMOVE
+    noteBelow = (uint32_t*)realloc(noteBelow, (size_t)noteCap * sizeof(uint32_t));
+    if (!noteBelow) grid_oom();
+#endif
+    if (!notes || !chunks) grid_oom();
+    for (uint32_t i = 0; i < noteN >> CHUNK_SHIFT; i++)
+        chunks[i].dirty = 1; // the buffer is made again too
 }
 
-static void bind_vertex_attribs(GLuint array, GLuint buffer, GLuint endBuf)
+static void notes_free(void)
 {
-    glBindVertexArray(array);
-    glBindBuffer(GL_ARRAY_BUFFER, buffer);
-
-    glEnableVertexAttribArray(0);
-    glVertexAttribIPointer(0, 1, GL_INT, 8, (void*)0);
-    glVertexAttribDivisor(0, 1);
-
-    glEnableVertexAttribArray(2);
-    glVertexAttribIPointer(2, 1, GL_UNSIGNED_INT, 8, (void*)4);
-    glVertexAttribDivisor(2, 1);
-
-    glBindBuffer(GL_ARRAY_BUFFER, endBuf);
-    glEnableVertexAttribArray(1);
-    glVertexAttribIPointer(1, 1, GL_INT, 4, (void*)0);
-    glVertexAttribDivisor(1, 1);
-
-    glBindVertexArray(0);
+    free(notes);
+    free(chunks);
+    notes = NULL;
+    chunks = NULL;
+#ifdef DONT_OVERLAP_REMOVE
+    free(noteBelow);
+    noteBelow = NULL;
+#endif
+    noteN = noteCap = noteGpuCap = 0;
+    notesValid = 0;
+    glBindBuffer(GL_ARRAY_BUFFER, noteVBO);
+    glBufferData(GL_ARRAY_BUFFER, 0, NULL, GL_DYNAMIC_DRAW);
     glBindBuffer(GL_ARRAY_BUFFER, 0);
 }
 
-// ---- patch scatter ---------------------------------------------------------------------------------------------
-static void scatter_init(void)
+// CC 84 (portamento control) up to tick: the key the next note of the channel glides from
+static void __attribute__((noinline)) apply_porta(int64_t tick)
 {
-    GLint maxFragImages = 0;
-    glGetIntegerv(GL_MAX_FRAGMENT_IMAGE_UNIFORMS, &maxFragImages);
-    if (maxFragImages < 1)
+    for (; portaNext < bendCount && bendArr[portaNext].tick <= tick; portaNext++)
     {
-        fprintf(stderr, "no image units in the fragment stage, an OpenGL 4.2 driver always has them\n");
-        exit(1);
+        const BendEvent* e = &bendArr[portaNext];
+        if (e->type == 84)
+            gkInfo[gk_block(trackGroups.runs ? e->key >> 4 : 0, e->key & 15)].src = (uint8_t)e->value;
     }
-    glGetIntegerv(GL_MAX_TEXTURE_BUFFER_SIZE, &maxNoteTexels);
-    printf("your gpu can support up to %d texels\n", maxNoteTexels);
-    patchShader = build_shader(PatchVertSrc, PatchFragSrc, 0);
-    glUseProgram(patchShader);
-    glUniform1i(glGetUniformLocation(patchShader, "uNotes"), 0); // image unit 0
-    glUseProgram(0);
-
-    glGenVertexArrays(1, &patchVao);
-    glGenBuffers(1, &patchVbo);
-    glBindVertexArray(patchVao);
-    glBindBuffer(GL_ARRAY_BUFFER, patchVbo);
-    glEnableVertexAttribArray(0);
-    glVertexAttribIPointer(0, 2, GL_UNSIGNED_INT, sizeof(Patch), (void*)0);
-    glBindVertexArray(0);
-    glBindBuffer(GL_ARRAY_BUFFER, 0);
-
-    glGenTextures(1, &noteTex);
-    glGenRenderbuffers(1, &patchRb);
-    glBindRenderbuffer(GL_RENDERBUFFER, patchRb);
-    glRenderbufferStorage(GL_RENDERBUFFER, GL_RGBA8, 1, 1);
-    glBindRenderbuffer(GL_RENDERBUFFER, 0);
-    glGenFramebuffers(1, &patchFbo);
-    glBindFramebuffer(GL_FRAMEBUFFER, patchFbo);
-    glFramebufferRenderbuffer(GL_FRAMEBUFFER, GL_COLOR_ATTACHMENT0, GL_RENDERBUFFER, patchRb);
-    glBindFramebuffer(GL_FRAMEBUFFER, 0);
 }
 
-// the end buffer as the image the patches are stored into, called when the buffer is a new one
-static void bind_note_image(void)
+// the events of one track at one tick
+static inline __attribute__((always_inline)) void note_events(const uint8_t* p, const uint8_t* end, uint32_t track, uint32_t tick)
 {
-    glBindTexture(GL_TEXTURE_BUFFER, noteTex);
-    glTexBuffer(GL_TEXTURE_BUFFER, GL_R32UI, endBuffer);
-    glBindTexture(GL_TEXTURE_BUFFER, 0);
-    glBindImageTexture(0, noteTex, 0, GL_FALSE, 0, GL_WRITE_ONLY, GL_R32UI);
-    if (!startTex) glGenTextures(1, &startTex); // StartTick and PackedData as texels, the pass that lights the notes under the cursor reads them
-    glBindTexture(GL_TEXTURE_BUFFER, startTex);
-    glTexBuffer(GL_TEXTURE_BUFFER, GL_RG32UI, vboBuffer);
-    glBindTexture(GL_TEXTURE_BUFFER, 0);
-}
-
-// ---- pages ----------------------------------------------------------------------------------------------------
-// every page back to the free queue in order, nothing in the buffer is kept
-static void ring_reset(void)
-{
-    kb_zero();
-    freeHead = freeCount = 0;
-    for (int p = 0; p < poolPages; p++)
-        freeq_push(p);
-    pageOrigin = pageLo = pageHi = livePages = 0;
-    noteHead = 0;
-    batchN = 0;
-    patchN = 0;
-    growFailed = 0;
-}
-
-// a buffer of newPages pages. keep: the pages in use are copied over on the GPU and the new pages are free, otherwise the
-// buffer starts empty. returns 0, and changes nothing, when there is no memory for it
-static int pool_resize(int newPages, int keep)
-{
-    int maxpages = maxNoteTexels / PAGE_NOTES;
-    if ((int64_t)(poolPages * PAGE_NOTES) >= maxNoteTexels) // a note is a texel of the end buffer's image, more would not be reachable
+    if (UNLIKELY(portaNext < bendCount && bendArr[portaNext].tick <= (int64_t)tick)) apply_porta(tick);
+    while (p < end)
     {
-        printf("resize attempt exceeded more than MaxNoteTexels! (%d) attempted resize to %" PRId64 "\n", maxNoteTexels, (int64_t)newPages * PAGE_NOTES);
-        return 0;
-    }
-    newPages = MIN(newPages, maxpages);
-    GLuint nb[2];
-    const GLsizeiptr size[2] = { (GLsizeiptr)newPages * PAGE_NOTES * 8, (GLsizeiptr)newPages * PAGE_NOTES * 4 };
-    glGenBuffers(2, nb);
-    while (glGetError() != GL_NO_ERROR) {}
-    GLenum err;
-    for (int k = 0; k < 2; k++)
-    {
-        glBindBuffer(GL_ARRAY_BUFFER, nb[k]);
-        glBufferStorage(GL_ARRAY_BUFFER, size[k], NULL, GL_DYNAMIC_STORAGE_BIT); // not mapped: lives in video memory
-        if ((err = glGetError()) != GL_NO_ERROR)
+        const uint32_t st = p[0], velocity = p[1];
+        p += 2;
+        uint8_t b;
+        if ((st & 0xE0) != 0x80) // not a note
         {
-            printf("pool resize error! message: %s\n", glErrorString(err));
-            glBindBuffer(GL_ARRAY_BUFFER, 0);
-            glDeleteBuffers(2, nb);
-            return 0;
+            while (!(*p++ & 0x80)) {}
+            continue;
         }
-    }
-    int old = poolPages;
-    if (keep && vboBuffer != 0)
-    {
-        int copyPages = old < newPages ? old : newPages;
-        const GLuint oldBuf[2] = { vboBuffer, endBuffer };
-        const int bytes[2] = { 8, 4 };
-        for (int k = 0; k < 2; k++)
-        {
-            glBindBuffer(GL_COPY_READ_BUFFER, oldBuf[k]);
-            glBindBuffer(GL_COPY_WRITE_BUFFER, nb[k]);
-            glCopyBufferSubData(GL_COPY_READ_BUFFER, GL_COPY_WRITE_BUFFER, 0, 0, (GLsizeiptr)copyPages * PAGE_NOTES * bytes[k]);
-        }
-        glBindBuffer(GL_COPY_READ_BUFFER, 0);
-        glBindBuffer(GL_COPY_WRITE_BUFFER, 0);
-    }
-    glBindBuffer(GL_ARRAY_BUFFER, 0);
-    if (vboBuffer != 0)
-    {
-        const GLuint oldBuf[2] = { vboBuffer, endBuffer };
-        glDeleteBuffers(2, oldBuf);
-    }
-    vboBuffer = nb[0];
-    endBuffer = nb[1];
-    poolPages = newPages;
-    bind_vertex_attribs(vao, vboBuffer, endBuffer);
-    bind_note_image();
-    if (keep)
-    {
-        for (int p = old; p < newPages; p++)
-            freeq_push(p);
-    }
-    else
-        ring_reset();
-    return 1;
-}
-
-static void flush_batch(void)
-{
-    int64_t n = batchN;
-    if (n == 0) return;
-    int64_t s = noteHead - n;
-    const RenderNote* src = batch;
-    uint32_t sp[PAGE_NOTES * 2], en[PAGE_NOTES];
-    while (n > 0)
-    {
-        int64_t i = (s >> PAGE_SHIFT) - pageOrigin;
-        int64_t seg = PAGE_NOTES - (s & PAGE_MASK);
-        if (seg > n) seg = n;
-        if (i >= pageLo && i < pageHi && pages[i].phys >= 0) // a page dropped for lack of memory has nowhere to go
-        {
-            for (int64_t k = 0; k < seg; k++)
+        const uint32_t block = gk_block(track, st & 0x0F);
+        GridKey* keys = gkKeys + (size_t)block * 128;
+        GridBlock* info = &gkInfo[block];
+        do {
+            b = *p++;
+            const uint32_t key = b & 0x7F;
+            GridKey* k = &keys[key];
+            if ((st & 0xF0) == 0x80)
             {
-                sp[2 * k] = (uint32_t)src[k].StartTick;
-                sp[2 * k + 1] = src[k].PackedData;
-                en[k] = (uint32_t)src[k].EndTick;
+                if (!KEY_SOUNDS(*k)) continue;
+                k->held -= KEY_ONE;
+#ifndef DONT_OVERLAP_REMOVE
+                if (KEY_SOUNDS(*k)) continue;
+#endif
+                const uint32_t n = k->start;
+                Chunk* c = &chunks[n >> CHUNK_SHIFT];
+                notes[n].end = c->maxEnd = tick ? (int32_t)tick : 1;
+                c->open--;
+                c->dirty = 1;
+#ifdef DONT_OVERLAP_REMOVE
+                k->start = noteBelow[n];
+#endif
+                continue;
             }
-            GLintptr at = (GLintptr)pages[i].phys * PAGE_NOTES + (s & PAGE_MASK);
-            glBindBuffer(GL_ARRAY_BUFFER, vboBuffer);
-            glBufferSubData(GL_ARRAY_BUFFER, at * 8, (GLsizeiptr)seg * 8, sp);
-            glBindBuffer(GL_ARRAY_BUFFER, endBuffer);
-            glBufferSubData(GL_ARRAY_BUFFER, at * 4, (GLsizeiptr)seg * 4, en);
-        }
-        s += seg;
-        src += seg;
-        n -= seg;
-    }
-    glBindBuffer(GL_ARRAY_BUFFER, 0);
-    batchN = 0;
-}
-
-static void __attribute__((noinline)) patch_grow(void)
-{
-    patchCap = patchCap ? patchCap * 2 : 4096;
-    patches = (Patch*)realloc(patches, (size_t)patchCap * sizeof(Patch));
-}
-
-static inline void patch_add(uint32_t note, int32_t end)
-{
-    if (UNLIKELY(patchN == patchCap)) patch_grow();
-    patches[patchN++] = (Patch){note, (uint32_t)end};
-}
-
-// one point per patch, the vertex shader stores the end tick into the buffer. the work is the number of patches, and
-// not, as with the pages, the number of notes in the pages that have one
-static void patch_scatter(void)
-{
-    GLint viewport[4];
-    glUseProgram(patchShader);
-    glGetIntegerv(GL_VIEWPORT, viewport);
-    glBindFramebuffer(GL_FRAMEBUFFER, patchFbo);
-    glViewport(0, 0, 1, 1);
-    glColorMask(GL_FALSE, GL_FALSE, GL_FALSE, GL_FALSE);
-    glBindVertexArray(patchVao);
-    glBindBuffer(GL_ARRAY_BUFFER, patchVbo);
-    for (int64_t i = 0; i < patchN; i += PATCH_CHUNK)
-    {
-        int64_t n = patchN - i < PATCH_CHUNK ? patchN - i : PATCH_CHUNK;
-        glBufferData(GL_ARRAY_BUFFER, (GLsizeiptr)(n * sizeof(Patch)), patches + i, GL_STREAM_DRAW);
-        glDrawArrays(GL_POINTS, 0, (GLsizei)n);
-    }
-    glBindBuffer(GL_ARRAY_BUFFER, 0);
-    glBindVertexArray(0);
-    glColorMask(GL_TRUE, GL_TRUE, GL_TRUE, GL_TRUE);
-    glViewport(viewport[0], viewport[1], viewport[2], viewport[3]);
-    glBindFramebuffer(GL_FRAMEBUFFER, 0);
-    glUseProgram(0);
-    // the notes are read as vertex attributes next, and written by glBufferSubData (new notes), glCopyBufferSubData (resize)
-    glMemoryBarrier(GL_VERTEX_ATTRIB_ARRAY_BARRIER_BIT | GL_BUFFER_UPDATE_BARRIER_BIT | GL_TEXTURE_FETCH_BARRIER_BIT);
-}
-
-// writes the ends in patches into the buffer
-static void flush_patches(void)
-{
-    if (patchN == 0) return;
-    patch_scatter();
-    patchN = 0;
-}
-
-static void page_free(int64_t i)
-{
-    freeq_push(pages[i].phys);
-    pages[i].phys = -1;
-    livePages--;
-}
-
-// moves pageLo over the freed pages at the front, the newest page always stays
-static void pages_trim(void)
-{
-    while (pageLo < pageHi - 1 && pages[pageLo].phys < 0)
-        pageLo++;
-    if (pageLo >= 1024 && pageLo * 2 >= pageHi)
-    {
-        memmove(pages, pages + pageLo, (size_t)(pageHi - pageLo) * sizeof(PageInfo));
-        pageOrigin += pageLo;
-        pageHi -= pageLo;
-        pageLo = 0;
+#ifdef DONT_OVERLAP_REMOVE
+            const uint32_t below = KEY_SOUNDS(*k) ? k->start : 0;
+#endif
+            k->held += KEY_ONE;
+#ifndef DONT_OVERLAP_REMOVE
+            if (k->held >= 2 * KEY_ONE) continue; // a note on of a key that sounds already is not a note
+#endif
+            if (UNLIKELY((noteN & (CHUNK_NOTES - 1)) == 0))
+            {
+                if (noteN == noteCap) notes_grow();
+                chunks[noteN >> CHUNK_SHIFT] = (Chunk){0, 0, 1};
+            }
+            chunks[noteN >> CHUNK_SHIFT].open++;
+            chunks[noteN >> CHUNK_SHIFT].dirty = 1;
+#ifdef DONT_OVERLAP_REMOVE
+            noteBelow[noteN] = below;
+#endif
+            k->start = noteN;
+            const uint32_t from = info->src != 0xFF ? info->src : info->last; // CC 84 first
+            const uint32_t glide = from == 0xFF ? 0 : (uint8_t)(from - key);
+            info->src = 0xFF;
+            info->last = (uint8_t)key;
+            notes[noteN++] = (Note){(int32_t)tick, 0, glide << 24 | (uint32_t)info->color << 16 | key << 8 | velocity};
+        } while (!(b & 0x80));
     }
 }
 
-// a free physical page. when there is none the buffer doubles, and when there is no video memory for that the oldest
-// page makes room, its notes are gone
-static int phys_alloc(int* bn)
+static inline uint32_t chunk_count(void) { return (noteN + CHUNK_NOTES - 1) >> CHUNK_SHIFT; }
+static inline int chunk_seen(uint32_t i, int viewStart) { return chunks[i].open > 0 || chunks[i].maxEnd >= viewStart; }
+static inline uint32_t note_moved(const uint32_t* moved, uint32_t n) { return moved[n >> CHUNK_SHIFT] << CHUNK_SHIFT | (n & (CHUNK_NOTES - 1)); }
+
+// takes the chunks out that are not seen anymore
+static void notes_compact(int viewStart)
 {
-    if (freeCount == 0 && !growFailed && poolPages < MAX_POOL_PAGES)
+    const uint32_t count = chunk_count();
+    uint32_t* moved = (uint32_t*)calloc(count, sizeof(uint32_t)); // where a chunk went
+    if (!moved) grid_oom();
+    uint32_t n = 0;
+    for (uint32_t i = 0; i < count; i++)
     {
-        int np = poolPages * 2 < MAX_POOL_PAGES ? poolPages * 2 : MAX_POOL_PAGES;
-        printf("\nexpected vbo size limit to be reached! pre-doubling size to %s elements (%s MB of video memory used)\n", 
-            AddCommas((int64_t)np * PAGE_NOTES), 
-            AddCommas((int64_t)np * PAGE_NOTES * sizeof(RenderNote) >> 20));
-        if (!pool_resize(np, 1))
+        if (i < count - 1 && !chunk_seen(i, viewStart)) continue; // the last one is still being filled
+        moved[i] = n;
+        if (n != i)
         {
-            growFailed = 1;
-            puts("\ncannot allocate more elements! dropping oldest notes");
+            memcpy(notes + ((size_t)n << CHUNK_SHIFT), notes + ((size_t)i << CHUNK_SHIFT), CHUNK_NOTES * sizeof(Note));
+            chunks[n] = chunks[i];
+            chunks[n].dirty = 1;
         }
+#ifdef DONT_OVERLAP_REMOVE
+        for (uint32_t k = 0; k < CHUNK_NOTES; k++) // an older note that still sounds has been moved already
+            noteBelow[(n << CHUNK_SHIFT) + k] = note_moved(moved, noteBelow[(i << CHUNK_SHIFT) + k]);
+#endif
+        n++;
     }
-    if (freeCount == 0)
-    {
-        batchN = *bn; // the patches and the batch still point at the pages, write them before one is reused
-        flush_batch();
-        *bn = 0;
-        flush_patches();
-        int64_t i = pageLo;
-        while (pages[i].phys < 0) i++;
-        page_free(i);
-        cacheValid = 0; // its notes are gone, and the slots are used again
-        pages_trim();
-    }
-    freeCount--;
-    return freeQ[freeHead++ & (MAX_POOL_PAGES - 1)];
+    for (size_t i = 0; i < (size_t)gkBlocks * 128; i++)
+        if (KEY_SOUNDS(gkKeys[i])) gkKeys[i].start = note_moved(moved, gkKeys[i].start);
+    noteN -= (count - n) << CHUNK_SHIFT;
+    free(moved);
 }
 
-static void page_push(int* bn)
+// brings the notes to the view. from: where to start when they can't go on from the frame before
+static void notes_update(int viewStart, int viewEnd, int64_t from)
 {
-    int phys = phys_alloc(bn);
-    if (pageHi == pageCap)
+    static int lastViewStart;
+    if (!notesValid || viewStart < lastViewStart)
     {
-        pageCap = pageCap ? pageCap * 2 : 1024;
-        pages = (PageInfo*)realloc(pages, (size_t)pageCap * sizeof(PageInfo));
+        grid_silence();
+        for (uint32_t i = 0; i < gkBlocks; i++)
+            gkInfo[i].last = gkInfo[i].src = 0xFF;
+        noteN = 0;
+        noteCompactAt = 1 << 16;
+        portaNext = 0;
+        walk_seek(from);
+        notesValid = 1;
     }
-    pages[pageHi++] = (PageInfo){phys, 0, 0, INT32_MAX};
-    livePages++;
+    walk_to(viewEnd, note_events);
+    lastViewStart = viewStart;
+    if (noteN < noteCompactAt) return;
+    notes_compact(viewStart);
+    noteCompactAt = noteN + noteN / 2 + (1 << 16);
 }
 
-void Renderer_Init(void)
+// the start of the oldest note that is seen
+static int64_t notes_oldest(int viewStart)
 {
-    if (isInitialized) return;
+    for (uint32_t i = 0; i < chunk_count(); i++)
+        if (chunk_seen(i, viewStart)) return MIN(notes[i << CHUNK_SHIFT].start, viewStart);
+    return viewStart;
+}
 
-    quadShader = build_shader(QuadVertSrc, QuadFragSrc, 0);
-    cursorShader = build_shader(CursorVertSrc, CursorFragSrc, 0);
-    glGenVertexArrays(1, &cursorVAO); 
+static void notes_upload(void)
+{
+    glBindBuffer(GL_ARRAY_BUFFER, noteVBO);
+    if (noteGpuCap != noteCap)
+    {
+        noteGpuCap = noteCap;
+        glBufferData(GL_ARRAY_BUFFER, (GLsizeiptr)noteCap * sizeof(Note), NULL, GL_DYNAMIC_DRAW);
+    }
+    for (uint32_t i = 0, j, count = chunk_count(); i < count; i = j + 1)
+    {
+        for (j = i; j < count && chunks[j].dirty; j++) chunks[j].dirty = 0;
+        if (j == i) continue;
+        const uint32_t first = i << CHUNK_SHIFT, end = MIN(j << CHUNK_SHIFT, noteN);
+        glBufferSubData(GL_ARRAY_BUFFER, (GLintptr)first * sizeof(Note), (GLsizeiptr)(end - first) * sizeof(Note), notes + first);
+    }
+    glBindBuffer(GL_ARRAY_BUFFER, 0);
+}
+
+static void notes_render(int32_t tick, int viewStart, int viewEnd, float viewFrac, float yBottom, float yTop)
+{
+    notes_upload();
+    FrameUniforms u = {
+        .uMetrics = { 2.0f / WindowTicks, yBottom, (yTop - yBottom) / 128.0f },
+        .uGlowEnabled = EnableGlow,
+        .uViewFrac = viewFrac,
+        .uViewStart = viewStart,
+        .uViewEnd = viewEnd,
+        .uCurrentTick = tick,
+        .uTransparencyEnabled = EnableTransparency,
+        .uStretch = { stretch.n, stretch.bars },
+    };
+    memcpy(u.uPieceT, stretch.pieceT, sizeof(stretch.pieceT));
+    memcpy(u.uPieceF, stretch.pieceF, sizeof(stretch.pieceF));
+    memcpy(u.uPitch, pitchOut, sizeof(pitchOut));
+    const float ticksPerSec = (float)((double)ppq * bpm / 60.0);
+    for (int i = 0; i < 256; i++)
+        u.uGlide[i] = glideSec[i] * ticksPerSec;
+    glBindBuffer(GL_UNIFORM_BUFFER, frameUBO);
+    glBufferSubData(GL_UNIFORM_BUFFER, 0, sizeof(u), &u);
+    glBindBuffer(GL_UNIFORM_BUFFER, 0);
+
+    glUseProgram(noteShader);
+    glActiveTexture(GL_TEXTURE0);
+    glBindTexture(GL_TEXTURE_1D, paletteTex);
+    glBindVertexArray(noteVAO);
+    NotesDrawnLastFrame = 0;
+    for (uint32_t i = 0, j, count = chunk_count(); i < count; i = j + 1) // chunks next to each other are one draw
+    {
+        for (j = i; j < count && chunk_seen(j, viewStart); j++) {}
+        if (j == i) continue;
+        const uint32_t first = i << CHUNK_SHIFT, n = MIN(j << CHUNK_SHIFT, noteN) - first;
+        glDrawArraysInstancedBaseInstance(GL_TRIANGLE_STRIP, 0, 4, (GLsizei)n, first);
+        NotesDrawnLastFrame += (int)n;
+    }
+    glBindVertexArray(0);
+    glBindTexture(GL_TEXTURE_1D, 0);
+    glUseProgram(0);
+}
+
+static void notes_init(void)
+{
+    noteShader = build_shader(QuadVertSrc, QuadFragSrc);
+    glUseProgram(noteShader);
+    glUniform1i(glGetUniformLocation(noteShader, "uPalette"), 0);
+    glUseProgram(0);
 
     glGenBuffers(1, &frameUBO);
     glBindBuffer(GL_UNIFORM_BUFFER, frameUBO);
@@ -698,35 +407,304 @@ void Renderer_Init(void)
     glBindBufferBase(GL_UNIFORM_BUFFER, 0, frameUBO);
     glBindBuffer(GL_UNIFORM_BUFFER, 0);
 
+    glGenVertexArrays(1, &noteVAO);
+    glGenBuffers(1, &noteVBO);
+    glBindVertexArray(noteVAO);
+    glBindBuffer(GL_ARRAY_BUFFER, noteVBO);
+    for (int i = 0; i < 3; i++) // the fields of a Note
+    {
+        glEnableVertexAttribArray(i);
+        glVertexAttribIPointer(i, 1, i == 2 ? GL_UNSIGNED_INT : GL_INT, sizeof(Note), (void*)(intptr_t)(4 * i));
+        glVertexAttribDivisor(i, 1);
+    }
+    glBindVertexArray(0);
+    glBindBuffer(GL_ARRAY_BUFFER, 0);
+}
+
+// ---- the grid ---------------------------------------------------------------------------------------------------------
+// the cells are a texture of 128 x columns (a column of the screen is a row of it, so a column is uploaded in one piece), used as a
+// ring: a frame that scrolls writes the columns that came in over the ones that went out, nothing moves. one triangle puts it on
+// the screen
+static GLuint gridTex, gridLitTex, gridShader;
+static GLint ugOff, ugCols, ugPad, ugLanes, ugGlow;
+static int gridTexW, gridWT, gridStationary, gridViewStart;
+static int64_t gridBase;     // the pixel (from tick 0) that is in row 0 of the ring, the next one is in row 1 and so on, modulo the width
+static int64_t gridEnd;      // the pixel after the last one the grid has
+static Stretch gridStretch;
+
+static void grid_texture(GLuint tex, GLint format, int w, int h, GLenum layout)
+{
+    glBindTexture(GL_TEXTURE_2D, tex);
+    glTexImage2D(GL_TEXTURE_2D, 0, format, w, h, 0, layout, GL_UNSIGNED_INT, NULL);
+    glTexParameteri(GL_TEXTURE_2D, GL_TEXTURE_MIN_FILTER, GL_NEAREST);
+    glTexParameteri(GL_TEXTURE_2D, GL_TEXTURE_MAG_FILTER, GL_NEAREST);
+    glBindTexture(GL_TEXTURE_2D, 0);
+}
+
+static void grid_init(void)
+{
+    gridShader = build_shader(ScreenVertSrc, GridFragSrc);
+    glUseProgram(gridShader);
+    glUniform1i(glGetUniformLocation(gridShader, "uGrid"), 0);
+    glUniform1i(glGetUniformLocation(gridShader, "uLit"), 1);
+    glUniform1i(glGetUniformLocation(gridShader, "uPalette"), 2);
+    glUseProgram(0);
+    ugOff   = glGetUniformLocation(gridShader, "uOff");
+    ugCols  = glGetUniformLocation(gridShader, "uCols");
+    ugPad   = glGetUniformLocation(gridShader, "uPad");
+    ugLanes = glGetUniformLocation(gridShader, "uLanes");
+    ugGlow  = glGetUniformLocation(gridShader, "uGlow");
+    glGenTextures(1, &gridTex);
+    glGenTextures(1, &gridLitTex);
+    grid_texture(gridLitTex, GL_RGBA32UI, 128, 1, GL_RGBA_INTEGER);
+}
+
+// the last tick that is at or before the middle of column c of the view
+static int64_t column_tick(int c, int viewStart, int64_t originPx)
+{
+    const int64_t W = fbWidth;
+    if (!stationarynotes)
+        return ((2 * (originPx + c) + 1) * WindowTicks) / (2 * W);
+    if (stretch.n == 0)
+        return viewStart + ((2 * (int64_t)c + 1) * WindowTicks) / (2 * W);
+    const double x = (2.0 * c + 1.0) / (double)W - 1.0;
+    int g = 0;
+    for (int k = 1; k < stretch.n; k++)
+        if (x >= stretch.pieceF[k][0]) g = k;
+    return stretch.pieceT[g][0] + (int64_t)floor((x - stretch.pieceF[g][0]) / stretch.pieceF[g][1]);
+}
+
+// row i of the view the grid has now
+static inline int grid_row(int64_t i) { return (int)((gridEnd - gcW - gridBase + i) % gcW); }
+
+// the decoder has to start again for a view that starts at tick t. what sounds there is in the column of the old view at t, if it has
+// one, and the notes that are covered there are in the columns after it, where they come out. those are put back and the decoder
+// goes on from that column. otherwise it starts with silence at from
+#define GRID_HELD 16
+static void grid_restart(int64_t t, int64_t from)
+{
+    static GridOpen held[128][GRID_HELD]; // per key, oldest first
+    static uint8_t velocity[128][GRID_HELD];
+    int n[128] = {0};
+    int lo = 0, hi = gridValid ? gcW : 0;
+    while (lo < hi) // columns at or before t
+    {
+        const int mid = lo + (hi - lo) / 2;
+        if (gcTick[grid_row(mid)] <= t) lo = mid + 1; else hi = mid;
+    }
+    if (lo > 0)
+    {
+        from = gcTick[grid_row(lo - 1)];
+        const GridCell* prev = NULL;
+        for (int c = lo - 1; c < gcW; c++)
+        {
+            const int row = grid_row(c);
+            const GridCell* cell = gcCell + (size_t)row * 128;
+            for (int i = 0; i < 256; i++)
+            {
+                const int k = i >> 1, l = i & 1;
+                const uint32_t id = cell[k].id[l];
+                if (id == 0 || (prev && prev[k].id[l] == id) || n[k] == GRID_HELD) continue;
+                const int64_t start = cell_start(id, gcTick[row]);
+                if (start > from) continue;
+                const uint32_t slot = gcSlot[(size_t)row * 128 + k].of[l];
+                int have = 0, at = n[k];
+                for (int j = 0; j < n[k]; j++) have |= held[k][j].slot == slot;
+                if (have) continue;
+                for (; at > 0 && held[k][at - 1].start > (uint32_t)start; at--)
+                {
+                    held[k][at] = held[k][at - 1];
+                    velocity[k][at] = velocity[k][at - 1];
+                }
+                held[k][at] = (GridOpen){slot, (uint32_t)start};
+                velocity[k][at] = cell[k].velocity[l];
+                n[k]++;
+            }
+            prev = cell;
+        }
+        from++;
+    }
+    grid_silence();
+    for (int k = 0; k < 128; k++)
+        for (int i = 0; i < n[k]; i++)
+        {
+            gkKeys[held[k][i].slot] = (GridKey){held[k][i].start, KEY_ONE | velocity[k][i]};
+            go_push((uint32_t)k, held[k][i].slot, held[k][i].start);
+        }
+    walk_seek(from);
+}
+
+// the start of the oldest note at the left edge
+static int64_t grid_oldest(int64_t oldest)
+{
+    const int row = grid_row(0);
+    for (int i = 0; i < 256; i++)
+    {
+        const uint32_t id = gcCell[(size_t)row * 128 + (i >> 1)].id[i & 1];
+        if (id) oldest = MIN(oldest, cell_start(id, gcTick[row]));
+    }
+    return oldest;
+}
+
+// brings the grid to the view and uploads the columns that are new. from: where to start when nothing of the view is known
+static void grid_update(int viewStart, int64_t originPx, int64_t from)
+{
+    const int W = fbWidth;
+    int first = 0; // columns before this are there already
+    if (gridValid && gcW == W && gridWT == WindowTicks && gridStationary == stationarynotes && gridTransparency == EnableTransparency)
+    {
+        if (stationarynotes)
+        {
+            if (gridViewStart == viewStart && stretch_same(&gridStretch, &stretch)) return;
+        }
+        else if (originPx >= gridEnd - W)
+            first = (int)MAX(gridEnd - originPx, 0);
+    }
+    if (first == W) return;
+    const int64_t t0 = column_tick(first, viewStart, originPx);
+    // the decoder is at the last column of the grid, it can go on when the first new one is not before that
+    if (!gridValid || gcTick[grid_row(gcW - 1)] > t0)
+        grid_restart(t0, from);
+    cols_resize(W);
+    if (gridTexW != W) grid_texture(gridTex, GL_RGBA32UI, 128, W, GL_RGBA_INTEGER);
+    gridTexW = W;
+    gridTransparency = EnableTransparency;
+    if (first == 0) gridBase = originPx;
+    gridEnd = originPx + W;
+    const int start = grid_row(first);
+    for (int c = first, row = start; c < W; c++, row = row + 1 == W ? 0 : row + 1)
+        gcTick[row] = column_tick(c, viewStart, originPx);
+    grid_decode(start, W - first);
+    glBindTexture(GL_TEXTURE_2D, gridTex);
+    const int n = MIN(W - first, W - start);
+    glTexSubImage2D(GL_TEXTURE_2D, 0, 0, start, 128, n, GL_RGBA_INTEGER, GL_UNSIGNED_INT, gcCell + (size_t)start * 128);
+    if (n < W - first)
+        glTexSubImage2D(GL_TEXTURE_2D, 0, 0, 0, 128, W - first - n, GL_RGBA_INTEGER, GL_UNSIGNED_INT, gcCell);
+    glBindTexture(GL_TEXTURE_2D, 0);
+    gridWT = WindowTicks;
+    gridStationary = stationarynotes;
+    gridViewStart = viewStart;
+    gridStretch = stretch;
+    gridValid = 1;
+}
+
+// the notes under the cursor: the cells at it, and the ones a little to the right that started before it (a note that is covered at
+// the cursor and comes out again), up to four per lane
+#define GRID_LIT_COLUMNS 64
+static void grid_light(int32_t tick, float cursorX)
+{
+    uint32_t lit[128][4] = {{0}};
+    uint8_t n[128] = {0};
+    const int at = MAX(0, MIN((int)((cursorX + 1.0f) * 0.5f * (float)gcW), gcW - 1));
+    const uint32_t now = (uint32_t)(tick % GRID_TICKS);
+    const GridCell* prev = NULL;
+    for (int c = at; c < MIN(at + GRID_LIT_COLUMNS, gcW); c++)
+    {
+        const GridCell* cell = gcCell + (size_t)grid_row(c) * 128;
+        for (int i = 0; i < 256; i++)
+        {
+            const int k = i >> 1, l = i & 1;
+            const uint32_t x = cell[k].id[l];
+            if (x == 0 || (prev && prev[k].id[l] == x) || n[k] == 4) continue;
+            if ((now + GRID_TICKS + 1 - (x & 0xFFFFFF)) % GRID_TICKS >= GRID_TICKS / 2) continue; // starts after the cursor
+            if (lit[k][0] == x || lit[k][1] == x || lit[k][2] == x) continue;
+            lit[k][n[k]++] = x;
+        }
+        prev = cell;
+    }
+    glBindTexture(GL_TEXTURE_2D, gridLitTex);
+    glTexSubImage2D(GL_TEXTURE_2D, 0, 0, 0, 128, 1, GL_RGBA_INTEGER, GL_UNSIGNED_INT, lit);
+    glBindTexture(GL_TEXTURE_2D, 0);
+}
+
+static void grid_render(int32_t tick, int pad, float cursorX)
+{
+    if (EnableGlow) grid_light(tick, cursorX);
+    NotesDrawnLastFrame = (int)(gcNotes[grid_row(gcW - 1)] - gcNotes[grid_row(0)]);
+    glUseProgram(gridShader);
+    glUniform1i(ugOff, grid_row(0));
+    glUniform1i(ugCols, gcW);
+    glUniform1f(ugPad, (float)pad);
+    glUniform1f(ugLanes, 128.0f / (float)(fbHeight - 2 * pad));
+    glUniform1i(ugGlow, EnableGlow);
+    glActiveTexture(GL_TEXTURE2); glBindTexture(GL_TEXTURE_1D, paletteTex);
+    glActiveTexture(GL_TEXTURE1); glBindTexture(GL_TEXTURE_2D, gridLitTex);
+    glActiveTexture(GL_TEXTURE0); glBindTexture(GL_TEXTURE_2D, gridTex);
+    glBindVertexArray(emptyVAO);
+    glDrawArrays(GL_TRIANGLES, 0, 3);
+    glBindVertexArray(0);
+    glActiveTexture(GL_TEXTURE2); glBindTexture(GL_TEXTURE_1D, 0);
+    glActiveTexture(GL_TEXTURE1); glBindTexture(GL_TEXTURE_2D, 0);
+    glActiveTexture(GL_TEXTURE0); glBindTexture(GL_TEXTURE_2D, 0);
+    glUseProgram(0);
+}
+
+// ---- the cursor, and the frame ------------------------------------------------------------------------------------------
+static GLuint cursorShader;
+static GLint uc_cursorX, uc_halfWidth, uc_yBottom, uc_yTop;
+
+static void cursor_init(void)
+{
+    cursorShader = build_shader(CursorVertSrc, CursorFragSrc);
     uc_cursorX   = glGetUniformLocation(cursorShader, "uCursorX");
     uc_halfWidth = glGetUniformLocation(cursorShader, "uHalfWidthNDC");
     uc_yBottom   = glGetUniformLocation(cursorShader, "uYBottom");
     uc_yTop      = glGetUniformLocation(cursorShader, "uYTop");
-    uc_lineColor = glGetUniformLocation(cursorShader, "uLineColor");
+}
 
-    glUseProgram(quadShader);
-    glUniform1i(glGetUniformLocation(quadShader, "uPalette"), 0);
+static void draw_cursor(float cursorX, float yBottom, float yTop)
+{
+    glUseProgram(cursorShader);
+    glUniform1f(uc_cursorX, cursorX);
+    glUniform1f(uc_halfWidth, 1.0f / (float)fbWidth);
+    glUniform1f(uc_yBottom, yBottom);
+    glUniform1f(uc_yTop, yTop);
+    glBindVertexArray(emptyVAO);
+    glDrawArrays(GL_TRIANGLE_STRIP, 0, 4);
+    glBindVertexArray(0);
     glUseProgram(0);
+}
 
-    glGenVertexArrays(1, &vao);
+static void upload_palette(void)
+{
+    for (int i = 0; i < 256; i++)
+    {
+        uint32_t c = (uint32_t)(rand() % (0x1000000 - 0x808080) + 0x808080);
+        gridPalette[i][0] = (c >> 16) & 0xFF;
+        gridPalette[i][1] = (c >> 8) & 0xFF;
+        gridPalette[i][2] = c & 0xFF;
+    }
+    glBindTexture(GL_TEXTURE_1D, paletteTex);
+    glTexImage1D(GL_TEXTURE_1D, 0, GL_RGB8, 256, 0, GL_RGB, GL_UNSIGNED_BYTE, gridPalette);
+    glTexParameteri(GL_TEXTURE_1D, GL_TEXTURE_MIN_FILTER, GL_NEAREST);
+    glBindTexture(GL_TEXTURE_1D, 0);
+    paletteUploadPending = 0;
+}
+
+void Renderer_Init(void)
+{
+    if (isInitialized) return;
+    glGenVertexArrays(1, &emptyVAO);
     glGenTextures(1, &paletteTex);
-
-    freeQ = malloc(MAX_POOL_PAGES * sizeof(int));
-    batch = malloc(BATCH_NOTES * sizeof(RenderNote));
-
-    scatter_init();
-    pool_resize(RENDER_RING_MIN >> PAGE_SHIFT, 0);
+    cursor_init();
+    notes_init();
+    grid_init();
     isInitialized = 1;
+}
+
+// nothing is kept of the file that was loaded. called from other threads than the one that draws, so no GL here
+static void forget_file(void)
+{
+    isInitialized = 0;
+    gridValid = notesValid = 0;
+    grid_forget();
+    pitch_free();
 }
 
 void Renderer_InitForMIDI(void)
 {
-    isInitialized = 0;
-    kb_release(); // the new file has other tracks
+    forget_file();
     pitch_init();
-    ring_reset();
-    lastSweepEnd = -1;
-    lastWindowTicks = -1;
     paletteUploadPending = 1;
     isInitialized = 1;
     puts("renderer is ready");
@@ -734,727 +712,31 @@ void Renderer_InitForMIDI(void)
 
 void Renderer_ResetForUnload(void)
 {
-    isInitialized = 0;
-    pitch_free();
-    ring_reset();
-    lastSweepEnd = -1;
-    lastWindowTicks = -1;
-    if ((int64_t)poolPages * PAGE_NOTES > RENDER_RING_MIN)
-        deferredRingCap = RENDER_RING_MIN;
+    forget_file();
 }
 
 void Renderer_Dispose(void)
 {
-    isInitialized = 0;
-    kb_release();
-    pitch_free();
-    free(pages);
-    free(patches);
-    pages = NULL;
-    patches = NULL;
-    pageCap = patchCap = pageLo = pageHi = pageOrigin = livePages = 0;
-    ev_reader_free(&evReader);
-    glDeleteBuffers(1, &vboBuffer);
-    glDeleteBuffers(1, &endBuffer);
-    glDeleteBuffers(1, &patchVbo);
-    glDeleteFramebuffers(1, &patchFbo);
-    glDeleteRenderbuffers(1, &patchRb);
-    glDeleteBuffers(1, &frameUBO);
-    glDeleteTextures(1, &noteTex);
-    glDeleteTextures(1, &paletteTex);
-    glDeleteVertexArrays(1, &vao);
-    glDeleteVertexArrays(1, &patchVao);
-    glDeleteVertexArrays(1, &cursorVAO);
-    glDeleteProgram(patchShader);
-    glDeleteProgram(quadShader);
+    forget_file();
+    notes_free();
+    cols_resize(0);
+    ev_reader_free(&walkReader);
+    const GLuint textures[] = { paletteTex, gridTex, gridLitTex }, buffers[] = { noteVBO, frameUBO }, arrays[] = { emptyVAO, noteVAO };
+    glDeleteTextures(3, textures);
+    glDeleteBuffers(2, buffers);
+    glDeleteVertexArrays(2, arrays);
+    glDeleteProgram(noteShader);
+    glDeleteProgram(gridShader);
     glDeleteProgram(cursorShader);
-    if (quadShaderId) glDeleteProgram(quadShaderId);
-    if (resolveShader) glDeleteProgram(resolveShader);
-    quadShaderId = resolveShader = 0;
-    idFailed = 0;
-    glDeleteTextures(1, &startTex);
-    startTex = 0;
-    cache_free();
-    free(batch);
-    free(freeQ);
-    batch = NULL;
-    freeQ = NULL;
 }
 
-static void __attribute__((noinline)) batch_full(int* bn)
-{
-    batchN = *bn;
-    flush_batch();
-    *bn = 0;
-}
-
-// the note off of the note at slot32: its end goes in the batch if the note is still there, else in a patch
-static void __attribute__((noinline)) close_note(uint32_t slot32, int64_t tick, int bn)
-{
-    int64_t slot = noteHead - (int64_t)((uint32_t)noteHead - slot32); // the notes sounding are fewer than 2^32
-    int32_t end = tick ? (int32_t)tick : 1; // 0 means "still sounding"
-    int64_t i = (slot >> PAGE_SHIFT) - pageOrigin;
-    if (UNLIKELY(i < pageLo || i >= pageHi || pages[i].phys < 0)) return; // dropped when the video memory ran out
-    PageInfo* p = &pages[i];
-    p->open--;
-    closedThisFrame = 1;
-    if (end > p->maxEnd) p->maxEnd = end;
-    int64_t inBatch = slot - (noteHead - bn);
-    if (inBatch >= 0)
-        batch[inBatch].EndTick = end;
-    else
-        patch_add((uint32_t)((int64_t)p->phys * PAGE_NOTES + (slot & PAGE_MASK)), end);
-}
-
-// [currentOffset, runEnd) are whole runs of eventArr (see midistorage.h), offsets are in bytes, all of one track.
-// a run has one status, so its channel, and with it the key block, is looked up once per run, and the loop is chosen by
-// the status: note ons, note offs, and everything else is skipped. bn and the note counter stay in registers inside the loop,
-// and the note off of a note that is still in the batch is finished here instead of in close_note. the colour only has
-// room for 16 tracks (the palette), so tracks past that repeat colours, but never share key headers
-static int64_t process_run_events(uint8_t* messages, uint32_t track, int64_t currentOffset, int64_t runEnd, int64_t tick, int* bnp)
-{
-    if (UNLIKELY(track >= (uint64_t)kbTracks)) kb_grow(track);
-    const uint8_t* p = messages + currentOffset;
-    const uint8_t* end = messages + runEnd;
-    int bn = *bnp;
-    const int32_t endTick = tick ? (int32_t)tick : 1; // 0 means "still sounding"
-    while (p < end)
-    {
-        const uint32_t st = p[0], third = p[1];
-        p += 2;
-        Chan* ch = &chans[((int64_t)track << 4) | (st & 0x0F)];
-        KeyHeader* kb = ch->kb;
-        if (UNLIKELY(!kb)) kb = ch->kb = kb_alloc();
-        const uint32_t statusHigh = st & 0xF0;
-        uint8_t b;
-        if (statusHigh == 0x90)
-        {
-            const uint32_t packed = ((((track & 15) << 4) | (st & 0x0F)) << 16) | third;
-            do {
-                b = *p++;
-                const uint32_t key = b & 0x7F;
-                if (key_on(&kb[key], (uint32_t)noteHead))
-                {
-                    if (UNLIKELY((noteHead & PAGE_MASK) == 0)) { *bnp = bn; page_push(bnp); bn = *bnp; pages[pageHi - 1].first = (int32_t)tick; }
-                    pages[pageHi - 1].open++;
-                    noteHead++;
-                    const uint32_t from = ch->src != 0xFF ? ch->src : ch->last; // CC 84 first
-                    const uint32_t glide = from == 0xFF ? 0 : (uint32_t)(uint8_t)(int8_t)((int)from - (int)key);
-                    ch->src = 0xFF;
-                    ch->last = (uint8_t)key;
-                    batch[bn++] = (RenderNote){.StartTick = (int32_t)tick, .EndTick = 0, .PackedData = packed | (key << 8) | (glide << 24)};
-                    if (UNLIKELY(bn == BATCH_NOTES)) { *bnp = bn; batch_full(bnp); bn = *bnp; }
-                }
-            } while (!(b & 0x80));
-        }
-        else if (statusHigh == 0x80)
-        {
-            do {
-                b = *p++;
-                uint32_t slot32;
-                if (key_off(&kb[b & 0x7F], &slot32))
-                {
-                    const int64_t n = noteHead - (int64_t)((uint32_t)noteHead - slot32); // the notes sounding are fewer than 2^32
-                    const int64_t inBatch = n - (noteHead - bn);
-                    const int64_t i = (n >> PAGE_SHIFT) - pageOrigin;
-                    if (UNLIKELY(inBatch < 0 || i < pageLo || i >= pageHi || pages[i].phys < 0))
-                        close_note(slot32, tick, bn); // in video memory already (or its page was dropped): a patch
-                    else
-                    {
-                        PageInfo* pg = &pages[i];
-                        pg->open--;
-                        if (endTick > pg->maxEnd) pg->maxEnd = endTick;
-                        batch[inBatch].EndTick = endTick;
-                    }
-                }
-            } while (!(b & 0x80));
-        }
-        else
-            do { b = *p++; } while (!(b & 0x80));
-    }
-    *bnp = bn;
-    return runEnd;
-}
-
-// CC 84 (portamento control) up to tick, in tick order, for the notes of that tick
-static void __attribute__((noinline)) apply_porta(int64_t tick)
-{
-    while (portaNext < bendCount && bendArr[portaNext].tick <= tick)
-    {
-        const BendEvent* e = &bendArr[portaNext++];
-        if (e->type != 84) continue;
-        const uint32_t track = trackGroups.runs ? e->key >> 4 : 0;
-        if (UNLIKELY(track >= (uint64_t)kbTracks)) kb_grow(track);
-        chans[((int64_t)track << 4) | (e->key & 15)].src = (uint8_t)e->value;
-    }
-}
-
-// fresh: the sweep does not go on from the last one, so no note has a key before it
-static void sweep_range(int64_t fromTick, int64_t toTick, int fresh)
-{
-    if (activetickcount == 0 || !Timing_Present()) return;
-
-    int64_t limit = toTick < maxTick ? toTick : maxTick;
-    int bn = batchN;
-    if (fresh)
-    {
-        for (int64_t i = 0; i < kbTracks * 16; i++)
-            chans[i].last = chans[i].src = 0xFF;
-        portaNext = 0;
-    }
-
-    int64_t idx = Timing_FindTick(fromTick);
-    if (idx >= activetickcount) return;
-
-    TimingCursor tc; // the group idx, stepped along with it
-    Timing_Seek(&tc, idx);
-    int64_t currentOffset = tc.off;
-    int64_t groupStart = 0; // event offset where run groupIdx starts
-    int64_t groupIdx = (trackGroups.runs && trackGroups.count > 0) ? tg_find(&trackGroups, currentOffset, &groupStart) : 0;
-
-    while ((groupIdx < trackGroups.count) && (groupStart + trackGroups.runs[groupIdx] <= currentOffset))
-        groupStart += trackGroups.runs[groupIdx++];
-    while (idx < activetickcount && tc.tick <= limit)
-    {
-        int64_t tick = tc.tick;
-        if (UNLIKELY(portaNext < bendCount && bendArr[portaNext].tick <= tick)) apply_porta(tick);
-        Timing_Next(&tc); // group idx + 1, the end entry for the last
-        int64_t nextOffset = tc.off;
-
-        if (trackGroups.runs == NULL || trackGroups.count == 0)
-        {
-            currentOffset = process_run_events((uint8_t*)ev_base(&evReader, currentOffset, nextOffset), 0, currentOffset, nextOffset, tick, &bn);
-        }
-        else
-        {
-            while (currentOffset < nextOffset)
-            {
-                if (groupIdx >= trackGroups.count)
-                {
-                    currentOffset = process_run_events((uint8_t*)ev_base(&evReader, currentOffset, nextOffset), 0, currentOffset, nextOffset, tick, &bn);
-                    break;
-                }
-
-                int64_t groupEnd = groupStart + trackGroups.runs[groupIdx];
-                int64_t runEnd = groupEnd;
-                if (runEnd > nextOffset) runEnd = nextOffset;
-
-                currentOffset = process_run_events((uint8_t*)ev_base(&evReader, currentOffset, runEnd), trackGroups.tracks[groupIdx], currentOffset, runEnd, tick, &bn);
-
-                if (currentOffset >= groupEnd)
-                {
-                    groupStart = groupEnd;
-                    groupIdx++;
-                }
-            }
-        }
-        idx++;
-    }
-    batchN = bn;
-    flush_batch();
-}
-
-static void upload_palette(void)
-{
-    uint8_t paletteData[256 * 3];
-    for (int i = 0; i < 256; i++)
-    {
-        uint32_t c = (uint32_t)(rand() % (0x1000000 - 0x808080) + 0x808080);
-        paletteData[i * 3 + 0] = (c >> 16) & 0xFF;
-        paletteData[i * 3 + 1] = (c >> 8) & 0xFF;
-        paletteData[i * 3 + 2] = c & 0xFF;
-    }
-    glBindTexture(GL_TEXTURE_1D, paletteTex);
-    glTexImage1D(GL_TEXTURE_1D, 0, GL_RGB8, 256, 0, GL_RGB, GL_UNSIGNED_BYTE, paletteData);
-    glTexParameteri(GL_TEXTURE_1D, GL_TEXTURE_MIN_FILTER, GL_NEAREST);
-    glBindTexture(GL_TEXTURE_1D, 0);
-    paletteUploadPending = 0;
-    cacheValid = 0; // the colours of the picture that is kept are the old ones
-}
-
-// frees the pages that have nothing left to show: no note of them is sounding and all ended left of the view
-static void release_pages(int viewStart)
-{
-    for (int64_t i = pageLo; i < pageHi - 1; i++)
-    {
-        PageInfo* p = &pages[i];
-        if (p->phys >= 0 && p->open == 0 && p->maxEnd < viewStart)
-            page_free(i);
-    }
-    pages_trim();
-}
-
-static int64_t live_notes(void)
-{
-    if (livePages == 0) return 0;
-    int64_t newestStart = (pageOrigin + pageHi - 1) << PAGE_SHIFT;
-    return (livePages - 1) * PAGE_NOTES + (noteHead - newestStart);
-}
-
-// which pages a draw takes: all the live ones, or the ones a dirty rect strip can have a note in (a note of it is still sounding,
-// or ends at or after the tick the strip starts at: the sweep goes a little past the right edge, so a note that was swept can
-// be partly or wholly in the strip), or the ones that can have a note in the columns of the lit region (see region_lit)
-enum { DP_ALL, DP_STRIP, DP_REGION };
-static int64_t dpBoundary;  // DP_STRIP: the tick the strip starts at
-static int64_t dpRegionLo, dpRegionHi; // DP_REGION: the ticks of the columns that are drawn again
-static GLint drawBaseLoc = -1; // the base instance uniform of the program in use (-1: it has none)
-static inline int page_wanted(int64_t i, int mode)
-{
-    const PageInfo* p = &pages[i];
-    if (p->phys < 0) return 0;
-    if (mode == DP_STRIP) return p->open > 0 || p->maxEnd >= dpBoundary;
-    if (mode == DP_REGION) return p->first <= dpRegionHi && (p->open > 0 || p->maxEnd >= dpRegionLo);
-    return 1;
-}
-
-// the wanted pages in order, a run of pages that are also next to each other in the buffer is one draw
-static void draw_pages(int mode)
-{
-    glBindVertexArray(vao);
-    int64_t i = pageLo;
-    while (i < pageHi)
-    {
-        if (!page_wanted(i, mode)) { i++; continue; }
-        int64_t j = i;
-        int64_t notes = PAGE_NOTES;
-        while (j + 1 < pageHi && page_wanted(j + 1, mode) && pages[j + 1].phys == pages[j].phys + 1)
-            j++, notes += PAGE_NOTES;
-        if (j == pageHi - 1) // the newest page is not full
-            notes -= PAGE_NOTES - (noteHead - (((pageOrigin + j) << PAGE_SHIFT)));
-        if (drawBaseLoc >= 0) glUniform1i(drawBaseLoc, (GLint)((int64_t)pages[i].phys * PAGE_NOTES)); // the shader numbers notes by it
-        glDrawArraysInstancedBaseInstance(GL_TRIANGLE_STRIP, 0, 4, (GLsizei)notes, (GLuint)((int64_t)pages[i].phys * PAGE_NOTES));
-        i = j + 1;
-    }
-}
-
-// glow: 0 notes as they are, 1 the notes under the cursor lit. prog: the program (quadShader, or the one that numbers the notes), baseLoc its base instance uniform or -1
-static void draw_notes(int viewStart, int viewEnd, int32_t tick, float yBottom, float yTop, float pixelsPerTick, float viewFrac, int glow, int mode, GLuint prog, GLint baseLoc)
-{
-    float yStep = (yTop - yBottom) / 128.0f;
-    FrameUniforms uniforms = {
-        .uMetrics = { pixelsPerTick, yBottom, yStep },
-        .uGlowEnabled = glow,
-        .uViewFrac = viewFrac,
-        .uViewStart = viewStart,
-        .uViewEnd = viewEnd,
-        .uCurrentTick = tick,
-        .uTransparencyEnabled = EnableTransparency,
-    };
-
-    uniforms.uStretch[0] = stretch.n;
-    uniforms.uStretch[1] = stretch.bars;
-    memcpy(uniforms.uPieceT, stretch.pieceT, sizeof(stretch.pieceT));
-    memcpy(uniforms.uPieceF, stretch.pieceF, sizeof(stretch.pieceF));
-
-    glBindBuffer(GL_UNIFORM_BUFFER, frameUBO);
-    memcpy(uniforms.uPitch, pitchOut, sizeof(pitchOut));
-    const float ticksPerSec = (float)((double)ppq * bpm / 60.0);
-    for (int i = 0; i < 256; i++)
-        uniforms.uGlide[i] = glideSec[i] * ticksPerSec;
-    glBufferSubData(GL_UNIFORM_BUFFER, 0, sizeof(FrameUniforms), &uniforms);
-
-    glUseProgram(prog);
-    drawBaseLoc = baseLoc;
-    glActiveTexture(GL_TEXTURE0);
-    glBindTexture(GL_TEXTURE_1D, paletteTex);
-    draw_pages(mode);
-    glBindVertexArray(0);
-    glBindTexture(GL_TEXTURE_1D, 0);
-    glUseProgram(0);
-}
-
-// ---- dirty rects --------------------------------------------------------------------------------------------------
-// drawing every note of the window every frame costs the same however little changed. a note that is on the screen only
-// moves left as the song plays, so (when nothing else changes it, see dirty_ok) the picture of the notes is kept in a texture,
-// shifted left by the pixels the view has moved, and only the strip that came in at the right is drawn, from the pages that
-// can have a note in it (see page_wanted). the view starts on a whole pixel for that, so a shift is whole pixels and a note
-// keeps the pixels it was drawn in.
-// the notes under the cursor are lit, which changes a note as a whole, so the picture has no note lit. it is drawn with a second
-// target that holds, for every pixel, the number of the note on top there (the place of the note in the note buffers), and
-// what goes to the screen is made from the two: a pixel whose note is lit gets the colour of a lit note, any other the
-// picture's. that is what drawing all the notes in order with the glow gives. without the glow there is no second target and
-// the picture goes to the screen as it is
-int DirtyRects = 1;
-#ifndef DIRTY_MIN_NOTES
-#define DIRTY_MIN_NOTES 16384 // with fewer notes than this every note is drawn: that is cheaper than a pass over the window
-#endif
-static GLuint cacheFbo[2], cacheTex[2], idTex[2];
-static GLint idBaseLoc = -1, resTickLoc, resViewEndLoc;
-static int cacheCur, cacheW, cacheH;
-static int64_t cacheOriginPx, cacheNoteHead;
-typedef struct
-{
-    int windowTicks, stationary, viewStart, glow, transp;
-    float yBottom, yTop;
-    Stretch stretch;
-} CacheKey;
-static CacheKey cacheKey;
-
-static void cache_free(void)
-{
-    if (cacheFbo[0]) glDeleteFramebuffers(2, cacheFbo);
-    if (cacheTex[0]) glDeleteTextures(2, cacheTex);
-    if (idTex[0]) glDeleteTextures(2, idTex);
-    cacheFbo[0] = cacheFbo[1] = cacheTex[0] = cacheTex[1] = idTex[0] = idTex[1] = 0;
-    cacheW = cacheH = cacheValid = 0;
-}
-
-// the two pictures (the one that is kept and the one it is shifted into), each a colour and a note number target, for the size
-// of the window. 0: no, the notes are drawn as they always were then
-static int cache_ensure(void)
-{
-    if (cacheFbo[0] && cacheW == fbWidth && cacheH == fbHeight) return 1;
-    cache_free();
-    glGenTextures(2, cacheTex);
-    glGenTextures(2, idTex);
-    glGenFramebuffers(2, cacheFbo);
-    while (glGetError() != GL_NO_ERROR) {}
-    int ok = 1;
-    static const GLenum bufs[2] = { GL_COLOR_ATTACHMENT0, GL_COLOR_ATTACHMENT1 };
-    for (int i = 0; i < 2; i++)
-    {
-        glBindTexture(GL_TEXTURE_2D, cacheTex[i]);
-        glTexImage2D(GL_TEXTURE_2D, 0, GL_RGBA8, fbWidth, fbHeight, 0, GL_RGBA, GL_UNSIGNED_BYTE, NULL);
-        glTexParameteri(GL_TEXTURE_2D, GL_TEXTURE_MIN_FILTER, GL_NEAREST);
-        glTexParameteri(GL_TEXTURE_2D, GL_TEXTURE_MAG_FILTER, GL_NEAREST);
-        glBindTexture(GL_TEXTURE_2D, idTex[i]);
-        glTexImage2D(GL_TEXTURE_2D, 0, GL_R32UI, fbWidth, fbHeight, 0, GL_RED_INTEGER, GL_UNSIGNED_INT, NULL);
-        glTexParameteri(GL_TEXTURE_2D, GL_TEXTURE_MIN_FILTER, GL_NEAREST);
-        glTexParameteri(GL_TEXTURE_2D, GL_TEXTURE_MAG_FILTER, GL_NEAREST);
-        glBindFramebuffer(GL_FRAMEBUFFER, cacheFbo[i]);
-        glFramebufferTexture2D(GL_FRAMEBUFFER, GL_COLOR_ATTACHMENT0, GL_TEXTURE_2D, cacheTex[i], 0);
-        glFramebufferTexture2D(GL_FRAMEBUFFER, GL_COLOR_ATTACHMENT1, GL_TEXTURE_2D, idTex[i], 0);
-        glDrawBuffers(2, bufs);
-        if (glCheckFramebufferStatus(GL_FRAMEBUFFER) != GL_FRAMEBUFFER_COMPLETE) ok = 0;
-        glDrawBuffers(1, bufs);
-        if (glCheckFramebufferStatus(GL_FRAMEBUFFER) != GL_FRAMEBUFFER_COMPLETE) ok = 0;
-    }
-    glBindFramebuffer(GL_FRAMEBUFFER, 0);
-    glBindTexture(GL_TEXTURE_2D, 0);
-    if (!ok || glGetError() != GL_NO_ERROR)
-    {
-        puts("no framebuffer for the dirty rects, drawing every frame");
-        cache_free();
-        DirtyRects = 0;
-        return 0;
-    }
-    cacheW = fbWidth;
-    cacheH = fbHeight;
-    cacheValid = 0;
-    return 1;
-}
-
-// the programs that number the notes and light the ones under the cursor, built when they are first needed. 0: they did not
-// build (the dirty rects are then not used with the glow)
-static int ids_ready(void)
-{
-    if (quadShaderId && resolveShader) return 1;
-    if (idFailed) return 0;
-    quadShaderId = try_build_shader(QuadVertSrc, QuadFragIdSrc);
-    resolveShader = try_build_shader(ResolveVertSrc, ResolveFragSrc);
-    if (!quadShaderId || !resolveShader)
-    {
-        puts("the programs for the dirty rects with glow did not build, drawing every frame with it");
-        if (quadShaderId) glDeleteProgram(quadShaderId);
-        if (resolveShader) glDeleteProgram(resolveShader);
-        quadShaderId = resolveShader = 0;
-        idFailed = 1;
-        return 0;
-    }
-    glUseProgram(quadShaderId);
-    glUniform1i(glGetUniformLocation(quadShaderId, "uPalette"), 0);
-    idBaseLoc = glGetUniformLocation(quadShaderId, "uBaseInstance");
-    glUseProgram(resolveShader);
-    glUniform1i(glGetUniformLocation(resolveShader, "uColorTex"), 0);
-    glUniform1i(glGetUniformLocation(resolveShader, "uIdTex"), 1);
-    glUniform1i(glGetUniformLocation(resolveShader, "uNoteData"), 2);
-    glUniform1i(glGetUniformLocation(resolveShader, "uNoteEnd"), 3);
-    glUniform1i(glGetUniformLocation(resolveShader, "uPalette"), 4);
-    resTickLoc = glGetUniformLocation(resolveShader, "uTick");
-    resViewEndLoc = glGetUniformLocation(resolveShader, "uViewEnd");
-    glUseProgram(0);
-    return 1;
-}
-
-static int64_t lastOriginPx;
-static int stableFrames;     // frames the zoom and the pitch have been as they are
-static int cacheScaled;      // times the picture was resampled for a zoom in since it was drawn: it is not exact then
-static int pitchChanged;     // the pitch or the glide of a channel is not what it was in the frame before
-
-// notes in the pages a draw of this mode takes
-static int64_t count_pages(int mode)
-{
-    int64_t n = 0;
-    for (int64_t i = pageLo; i < pageHi; i++)
-        if (page_wanted(i, mode))
-            n += i == pageHi - 1 ? noteHead - ((pageOrigin + i) << PAGE_SHIFT) : PAGE_NOTES;
-    return n;
-}
-
-// the ticks that can have a lit note (a note under the cursor): from the first start of the pages that can have one to the
-// end of the last of them (the view's end when a note of them is still sounding). 0 when there is none
-static int lit_ticks(int viewEnd, int32_t tick, int64_t* lo, int64_t* hi)
-{
-    *lo = INT64_MAX;
-    *hi = -1;
-    for (int64_t i = pageLo; i < pageHi; i++)
-    {
-        const PageInfo* p = &pages[i];
-        if (p->phys < 0 || p->first > tick || !(p->open > 0 || p->maxEnd >= tick)) continue;
-        if (p->first < *lo) *lo = p->first;
-        const int64_t e = p->open > 0 ? viewEnd : p->maxEnd;
-        if (e > *hi) *hi = e;
-    }
-    return *hi >= 0;
-}
-
-// the ticks of the columns that are drawn again: the lit ones and a little beyond them (a column is more than a tick)
-static void lit_region_ticks(int64_t lo, int64_t hi)
-{
-    const int64_t slack = 4 * (int64_t)WindowTicks / fbWidth + 4;
-    dpRegionLo = lo - slack;
-    dpRegionHi = hi + slack;
-}
-
-// the columns of the screen the lit ticks are in
-static int lit_columns(int64_t lo, int64_t hi, int viewStart, float viewFrac, float ppt, int* x0, int* x1)
-{
-    const float xl = ((float)(lo - viewStart) - viewFrac) * ppt - 1.0f;
-    const float xr = ((float)(hi - viewStart) - viewFrac) * ppt - 1.0f;
-    float a = floorf((xl + 1.0f) * 0.5f * (float)fbWidth) - 2.0f, b = ceilf((xr + 1.0f) * 0.5f * (float)fbWidth) + 2.0f;
-    if (a < 0.0f) a = 0.0f;
-    if (b > (float)fbWidth) b = (float)fbWidth;
-    *x0 = (int)a;
-    *x1 = (int)b;
-    return *x1 > *x0;
-}
-
-// whether keeping the picture draws fewer notes than all of them: the strip, as wide as the last frame moved the view, and with
-// transparency and glow the pages of the lit region. with held notes that run through the whole window (and pages that are
-// always open: a stuck note) it is nearly all of them
-static int cache_pays(int64_t originPx, int64_t total, int viewEnd, int32_t tick)
-{
-    if (total < DIRTY_MIN_NOTES) return 0;
-    if (!cacheValid && stableFrames < 3) return 0; // the zoom or the pitch is changing: a picture would not last
-    int64_t cost = 0;
-    if (!stationarynotes)
-    {
-        int64_t d = cacheKey.windowTicks == WindowTicks ? originPx - lastOriginPx : 1;
-        if (d < 1) d = 1;
-        if (d * 2 > fbWidth) d = fbWidth / 2;
-        dpBoundary = (int64_t)((double)(originPx + fbWidth - d - 1) * WindowTicks / fbWidth);
-        cost = count_pages(DP_STRIP);
-    }
-    if (EnableGlow && EnableTransparency)
-    {
-        int64_t lo, hi;
-        if (lit_ticks(viewEnd, tick, &lo, &hi))
-        {
-            lit_region_ticks(lo, hi);
-            cost += count_pages(DP_REGION);
-        }
-    }
-    return cacheValid ? cost * 5 < total * 4 : cost * 2 < total; // once it is kept, stay with it unless it stops paying
-}
-
-static int stretch_same(const Stretch* a, const Stretch* b)
-{
-    if (a->n != b->n) return 0;
-    if (a->n == 0) return 1;
-    return a->bars == b->bars && memcmp(a->pieceT, b->pieceT, (size_t)a->n * sizeof(a->pieceT[0])) == 0 && memcmp(a->pieceF, b->pieceF, (size_t)a->n * sizeof(a->pieceF[0])) == 0;
-}
-
-// the picture and the note numbers to the screen, the notes under the cursor lit
-static void resolve_to_screen(int32_t tick, int viewEnd)
-{
-    glBindFramebuffer(GL_FRAMEBUFFER, 0);
-    glUseProgram(resolveShader);
-    glUniform1i(resTickLoc, tick);
-    glUniform1i(resViewEndLoc, viewEnd);
-    glActiveTexture(GL_TEXTURE0); glBindTexture(GL_TEXTURE_2D, cacheTex[cacheCur]);
-    glActiveTexture(GL_TEXTURE1); glBindTexture(GL_TEXTURE_2D, idTex[cacheCur]);
-    glActiveTexture(GL_TEXTURE2); glBindTexture(GL_TEXTURE_BUFFER, startTex);
-    glActiveTexture(GL_TEXTURE3); glBindTexture(GL_TEXTURE_BUFFER, noteTex);
-    glActiveTexture(GL_TEXTURE4); glBindTexture(GL_TEXTURE_1D, paletteTex);
-    glBindVertexArray(cursorVAO); // no attributes, the vertex shader makes the triangle from the vertex number
-    glDrawArrays(GL_TRIANGLES, 0, 3);
-    glBindVertexArray(0);
-    glBindTexture(GL_TEXTURE_1D, 0);
-    glActiveTexture(GL_TEXTURE3); glBindTexture(GL_TEXTURE_BUFFER, 0);
-    glActiveTexture(GL_TEXTURE2); glBindTexture(GL_TEXTURE_BUFFER, 0);
-    glActiveTexture(GL_TEXTURE1); glBindTexture(GL_TEXTURE_2D, 0);
-    glActiveTexture(GL_TEXTURE0); glBindTexture(GL_TEXTURE_2D, 0);
-    glUseProgram(0);
-}
-
-// the notes under the cursor with transparency: a lit note is a layer under the notes drawn after it, and its colour changes
-// what they let through, which only drawing them again gives. so the columns that can have a lit note are cleared on the
-// screen and everything that can be in them is drawn, in order, from the pages that reach into them
-static void region_lit(int viewStart, int viewEnd, int32_t tick, float yBottom, float yTop, float ppt, float viewFrac)
-{
-    int64_t lo, hi;
-    int x0, x1;
-    if (!lit_ticks(viewEnd, tick, &lo, &hi) || !lit_columns(lo, hi, viewStart, viewFrac, ppt, &x0, &x1)) return;
-    lit_region_ticks(lo, hi);
-    glBindFramebuffer(GL_FRAMEBUFFER, 0);
-    glEnable(GL_SCISSOR_TEST);
-    glScissor(x0, 0, x1 - x0, fbHeight);
-    glClear(GL_COLOR_BUFFER_BIT);
-    draw_notes(viewStart, viewEnd, tick, yBottom, yTop, ppt, viewFrac, 1, DP_REGION, quadShader, -1);
-    glDisable(GL_SCISSOR_TEST);
-}
-
-// draws the notes through the picture that is kept (see above), 0 when it does not (and nothing is drawn). originPx: where
-// the view starts, in pixels from tick 0 (scrolling), swept: the sweep of this frame emitted a note or gave one an end,
-// incremental: it went on from the last one
-static int draw_notes_cached(int viewStart, int viewEnd, int32_t tick, float yBottom, float yTop, float ppt, float viewFrac,
-                             int64_t originPx, int incremental, int swept)
-{
-    const int W = fbWidth, H = fbHeight;
-    const int glow = EnableGlow, transp = EnableTransparency;
-    const int useId = glow && !transp; // opaque notes: the lit ones are found from the note numbers
-    const GLuint prog = useId ? quadShaderId : quadShader;
-    const GLint baseLoc = useId ? idBaseLoc : -1;
-    static const GLenum bufs[2] = { GL_COLOR_ATTACHMENT0, GL_COLOR_ATTACHMENT1 };
-    static const GLfloat clearColor[4] = { 0.0f, 0.0f, 0.0f, 0.0f };
-    static const GLuint clearId[4] = { 0, 0, 0, 0 };
-    const int targets = useId ? 2 : 1;
-    const int hadPicture = cacheValid;
-    // the notes of the picture were drawn with the pitch they had then (the picture is only kept from the frame before)
-    if (pitchChanged) cacheValid = 0;
-    // 0: draw all, 1: shift by whole pixels and draw the strip, 2: the picture is as it is, 3: the picture resampled for a small
-    // zoom in (a window of fewer ticks), then the strip. [sx0, sx1) of the picture goes to [0, dstEnd), the strip is the rest
-    int mode = 0, sx0 = 0, sx1 = 0, dstEnd = 0;
-    if (cacheValid && incremental && cacheKey.stationary == stationarynotes && cacheKey.glow == glow && cacheKey.transp == transp &&
-        cacheKey.yBottom == yBottom && cacheKey.yTop == yTop)
-    {
-        if (cacheKey.windowTicks == WindowTicks)
-        {
-            if (stationarynotes)
-            {
-                if (cacheKey.viewStart == viewStart && stretch_same(&cacheKey.stretch, &stretch) && cacheNoteHead == noteHead && !swept)
-                    mode = 2;
-            }
-            else
-            {
-                const int64_t d = originPx - cacheOriginPx;
-                if (d == 0) mode = 2;
-                else if (d > 0 && d * 2 <= W) { mode = 1; sx0 = (int)d; sx1 = W; dstEnd = W - (int)d; }
-            }
-        }
-        else if (!stationarynotes && WindowTicks < cacheKey.windowTicks && (double)cacheKey.windowTicks <= 1.25 * WindowTicks && cacheScaled < 12)
-        {
-            // p' = k p + (k O - O'), p a pixel of the picture, O where its view starts (in pixels), k how much the zoom went in
-            const double k = (double)cacheKey.windowTicks / WindowTicks;
-            const double d0 = k * (double)cacheOriginPx - (double)originPx;
-            int end = (int)floor(d0 + k * W);
-            if (end > W) end = W;
-            const int s0 = (int)floor((0.0 - d0) / k + 0.5), s1 = (int)floor(((double)end - d0) / k + 0.5);
-            if (s0 >= 0 && s1 <= W && s1 - s0 >= 2 && end >= W / 2) { mode = 3; sx0 = s0; sx1 = s1; dstEnd = end; }
-        }
-    }
-    // a picture that was resampled is a little off at the edges of the notes: once the zoom is steady it is drawn again
-    if (mode != 0 && cacheScaled > 0 && stableFrames >= 20) mode = 0;
-    if (mode == 0 && hadPicture && stableFrames < 3) // it would be made again: not while the zoom or the pitch is changing
-    {
-        cacheValid = 0;
-        return 0;
-    }
-    if (mode == 0)
-    {
-        glBindFramebuffer(GL_FRAMEBUFFER, cacheFbo[cacheCur]);
-        glDrawBuffers(targets, bufs);
-        glClearBufferfv(GL_COLOR, 0, clearColor);
-        if (useId) glClearBufferuiv(GL_COLOR, 1, clearId);
-        draw_notes(viewStart, viewEnd, tick, yBottom, yTop, ppt, viewFrac, 0, DP_ALL, prog, baseLoc);
-        cacheScaled = 0;
-    }
-    else if (mode == 1 || mode == 3)
-    {
-        const int next = 1 - cacheCur;
-        glBindFramebuffer(GL_READ_FRAMEBUFFER, cacheFbo[cacheCur]);
-        glBindFramebuffer(GL_DRAW_FRAMEBUFFER, cacheFbo[next]);
-        for (int a = 0; a < targets; a++) // the colour and, with the notes numbered, the note numbers
-        {
-            glReadBuffer(GL_COLOR_ATTACHMENT0 + a);
-            glDrawBuffer(GL_COLOR_ATTACHMENT0 + a);
-            glBlitFramebuffer(sx0, 0, sx1, H, 0, 0, dstEnd, H, GL_COLOR_BUFFER_BIT, GL_NEAREST);
-        }
-        glReadBuffer(GL_COLOR_ATTACHMENT0);
-        cacheCur = next;
-        glBindFramebuffer(GL_FRAMEBUFFER, cacheFbo[cacheCur]);
-        glDrawBuffers(targets, bufs);
-        if (dstEnd < W)
-        {
-            glEnable(GL_SCISSOR_TEST);
-            glScissor(dstEnd, 0, W - dstEnd, H);
-            glClearBufferfv(GL_COLOR, 0, clearColor);
-            if (useId) glClearBufferuiv(GL_COLOR, 1, clearId);
-            // the first tick of the strip, a pixel early to be safe: a note that ends before it has no pixel in the strip
-            dpBoundary = (int64_t)((double)(originPx + dstEnd - 1) * WindowTicks / W);
-            draw_notes(viewStart, viewEnd, tick, yBottom, yTop, ppt, viewFrac, 0, DP_STRIP, prog, baseLoc);
-            glDisable(GL_SCISSOR_TEST);
-        }
-        if (mode == 3) cacheScaled++;
-    }
-    if (useId)
-        resolve_to_screen(tick, viewEnd);
-    else
-    {
-        glBindFramebuffer(GL_READ_FRAMEBUFFER, cacheFbo[cacheCur]);
-        glReadBuffer(GL_COLOR_ATTACHMENT0);
-        glBindFramebuffer(GL_DRAW_FRAMEBUFFER, 0);
-        glBlitFramebuffer(0, 0, W, H, 0, 0, W, H, GL_COLOR_BUFFER_BIT, GL_NEAREST);
-        if (glow && transp)
-            region_lit(viewStart, viewEnd, tick, yBottom, yTop, ppt, viewFrac);
-    }
-    glBindFramebuffer(GL_FRAMEBUFFER, 0);
-    cacheKey.windowTicks = WindowTicks;
-    cacheKey.stationary = stationarynotes;
-    cacheKey.viewStart = viewStart;
-    cacheKey.glow = glow;
-    cacheKey.transp = transp;
-    cacheKey.yBottom = yBottom;
-    cacheKey.yTop = yTop;
-    cacheKey.stretch = stretch;
-    cacheOriginPx = originPx;
-    cacheNoteHead = noteHead;
-    cacheValid = 1;
-    return 1;
-}
-
-static void draw_cursor(float cursorX, int screenWidth, float yBottom, float yTop)
-{
-    glUseProgram(cursorShader);
-    glUniform1f(uc_cursorX, cursorX);
-    glUniform1f(uc_halfWidth, 1.0f / (float)screenWidth);
-    glUniform1f(uc_yBottom, yBottom);
-    glUniform1f(uc_yTop, yTop);
-    glUniform3f(uc_lineColor, 1.0f, 0.0f, 0.0f);
-
-    glBindVertexArray(cursorVAO);
-    glDrawArrays(GL_TRIANGLE_STRIP, 0, 4);
-    glBindVertexArray(0);
-    glUseProgram(0);
-}
-
-int fbWidth = 0, fbHeight = 0, enablepitchbendvisualizations = 0, stretchmeasures = 1;
-static int pitchWasOn;
 void Renderer_Render(int32_t tick, int pad)
 {
-    if (deferredRingCap > 0)
-    {
-        pool_resize(deferredRingCap >> PAGE_SHIFT, 0);
-        deferredRingCap = -1;
-    }
-
-    if (!midiloaded || !isInitialized) return;
+    if (!midiloaded || !isInitialized || !Timing_Present() || fbWidth <= 0 || fbHeight <= 2 * pad) return;
 
     if (paletteUploadPending)
         upload_palette();
 
-    closedThisFrame = 0;
-    const int dirtyOK = DirtyRects && fbWidth > 0 && fbHeight > 0;
     float viewFrac = 0.0f;
     int64_t originPx = 0;
     int viewStart;
@@ -1478,7 +760,7 @@ void Renderer_Render(int32_t tick, int pad)
         viewStart = (tick - (WindowTicks >> 1));
     }
     viewStart = MAX(0, MIN(viewStart, maxTick));
-    if (dirtyOK && !stationarynotes)
+    if (!stationarynotes)
     {
         // the view starts on a whole pixel (a little left of where it was asked to), so the picture of the frame before is the
         // same one shifted by whole pixels. the shader gets the part of a tick that is over as uViewFrac
@@ -1489,77 +771,30 @@ void Renderer_Render(int32_t tick, int pad)
     }
     int viewEnd = MIN(viewStart + WindowTicks + (viewFrac > 0.0f), maxTick);
 
-    if (WindowTicks != lastWindowTicks)
+    const float cursorX = stretch.n > 0 ? stretch_x(&stretch, tick) : ((float)(tick - viewStart) - viewFrac) * (2.0f / WindowTicks) - 1.0f;
+    const float yBottom = -1.0f + 2.0f * pad / fbHeight;
+    const float yTop = 1.0f - 2.0f * pad / fbHeight;
+
+    // a bend keeps the notes drawn one by one for a window after it, so that a vibrato doesn't change the way all the time
+    static int64_t lastBent = -1;
+    if (enablepitchbendvisualizations && pitch_update(tick)) lastBent = tick;
+    const int bends = enablepitchbendvisualizations && lastBent >= 0 && tick >= lastBent && tick - lastBent <= WindowTicks;
+    // the way that takes over starts early enough for what sounds at the left edge already, within reason
+    int64_t from = viewStart;
+    if (bends && gridValid) from = grid_oldest(from);
+    if (!bends && notesValid) from = notes_oldest(viewStart);
+    from = MAX(from, viewStart - MAX((int64_t)WindowTicks, 1 << 15));
+    if (bends)
     {
-        pixelsPerTick = 2.0f / WindowTicks;
-        lastWindowTicks = WindowTicks;
-    }
-
-    // a view whose right end moved back (a zoom in) goes on from the last sweep: its notes are all there, beyond the edge
-    int incremental = lastSweepEnd >= 0 && viewStart >= lastViewStart;
-    const int64_t noteHeadBefore = noteHead;
-    if (!incremental)
-    {
-        // the pages that ended left of the previous view are gone, so a view that moved back needs a new sweep,
-        // even when its right end did not move (it stops at the end of the song)
-        ring_reset();
-        sweep_range(viewStart, viewEnd, 1);
-    }
-    else if (viewEnd > lastSweepEnd)
-        sweep_range(lastSweepEnd + 1, viewEnd, 0);
-
-    lastSweepEnd = incremental ? MAX(lastSweepEnd, viewEnd) : viewEnd;
-    lastViewStart = viewStart;
-    flush_patches();
-    release_pages(viewStart);
-
-    NotesDrawnLastFrame = (int)live_notes();
-
-    float yBottom = -1.0f + 2.0f * pad / fbHeight;
-    float yTop = 1.0f - 2.0f * pad / fbHeight;
-
-    if (!enablepitchbendvisualizations)
-    {
-        if (pitchWasOn) pitch_reset();
-        pitchWasOn = 0;
+        gridValid = 0;
+        notes_update(viewStart, viewEnd, from);
+        notes_render(tick, viewStart, viewEnd, viewFrac, yBottom, yTop);
     }
     else
     {
-        pitchWasOn = 1;
-        pitch_update(tick);
+        if (notesValid) notes_free();
+        grid_update(viewStart, originPx, from);
+        grid_render(tick, pad, cursorX);
     }
-    // the picture that is kept is not worth it while the zoom or the pitch is changing from frame to frame, and notes that
-    // glide change by themselves
-    int gliding = 0;
-    if (enablepitchbendvisualizations)
-        for (int i = 0; i < 256; i++)
-            if (glideSec[i] > 0.0f) { gliding = 1; break; }
-    {
-        static int prevWT;
-        static float prevPitch[256], prevGlide[256];
-        pitchChanged = memcmp(prevPitch, pitchOut, sizeof(pitchOut)) || memcmp(prevGlide, glideSec, sizeof(glideSec));
-        const int moving = WindowTicks != prevWT || pitchChanged;
-        stableFrames = moving ? 0 : (stableFrames < 1000 ? stableFrames + 1 : stableFrames);
-        prevWT = WindowTicks;
-        memcpy(prevPitch, pitchOut, sizeof(pitchOut));
-        memcpy(prevGlide, glideSec, sizeof(glideSec));
-    }
-    if (NotesDrawnLastFrame > 0)
-    {
-        int drawn = 0;
-        const int needIds = EnableGlow && !EnableTransparency;
-        if (dirtyOK && !gliding && !(EnableGlow && EnableTransparency && stretch.n > 0) && cache_ensure() && (!needIds || ids_ready()) &&
-            cache_pays(originPx, NotesDrawnLastFrame, viewEnd, tick))
-            drawn = draw_notes_cached(viewStart, viewEnd, tick, yBottom, yTop, pixelsPerTick, viewFrac, originPx, incremental,
-                                      noteHead != noteHeadBefore || closedThisFrame);
-        if (!drawn)
-        {
-            cacheValid = 0;
-            draw_notes(viewStart, viewEnd, tick, yBottom, yTop, pixelsPerTick, viewFrac, EnableGlow, DP_ALL, quadShader, -1);
-        }
-    }
-    else
-        cacheValid = 0;
-    lastOriginPx = originPx;
-    draw_cursor(stretch.n > 0 ? stretch_x(&stretch, tick) : ((float)(tick - viewStart) - viewFrac) * pixelsPerTick - 1.0f, fbWidth, yBottom, yTop);
+    draw_cursor(cursorX, yBottom, yTop);
 }

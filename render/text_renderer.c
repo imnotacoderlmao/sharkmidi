@@ -46,7 +46,7 @@ void Text_Init(void)
 {
     vertexBuf = (TextVertex*)malloc(MAX_TOTAL_QUADS * 4 * sizeof(TextVertex));
     tempBuf = (struct TempVert*)malloc(TEMP_QUADS * 4 * sizeof(struct TempVert));
-    textShader = build_shader(TextVertSrc, TextFragSrc, 0);
+    textShader = build_shader(TextVertSrc, TextFragSrc);
     u_screenSize = glGetUniformLocation(textShader, "uScreenSize");
 
     glGenVertexArrays(1, &textVAO);
