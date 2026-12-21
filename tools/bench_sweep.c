@@ -35,9 +35,9 @@ int main(int argc, char** argv)
         double best = 1e9;
         for (int r = 0; r < reps; r++)
         {
-            grid_silence();
-            walk_seek(0);
-            gridNotes = 0;
+            grid_silence(&grid);
+            walk_seek(&grid, 0);
+            grid.notes = 0;
             const int64_t columns = maxTick * width / window;
             const double start = get_time();
             int row = 0;

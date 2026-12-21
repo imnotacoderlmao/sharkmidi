@@ -2,12 +2,14 @@
 #define midistorage_hdr
 #include <stdint.h>
 #include <stddef.h>
-// eventArr is a byte stream, and every event_offset (timingArr, the track index) is a position in it, in bytes.
+// eventArr is a byte stream, and every offset (the tick groups, the track index) is a position in it, in bytes.
 // the events of one track at one tick (a group) are stored as runs of events that share a status and a third
 // byte, which in black midi is nearly all of them:
-//     status      0x80 - 0xEF, as the event is stored (a note on with velocity 0 is a note off with velocity 64)
-//     third byte  0x00 - 0x7F (0 for the events that only have one data byte)
-//     notes       one byte per event, 0x00 - 0x7F, bit 7 set on the last one of the run
+//     status      the only byte with bit 7 set, so a run ends where the next one starts (one more is after the end of the stream)
+//                 0x90 - 0xEF   as the event is stored, the third byte comes next (0 for the events that only have one data byte)
+//                 0x80 - 0x8F   note offs, the third byte is always 64 and not there (a note on with velocity 0 is one of these)
+//                 0xF0 - 0xFF   note ons of that channel with velocity 127, it is not there either
+//     notes       one byte per event, 0x00 - 0x7F
 // a run never crosses a group, so any group, and so any tick, starts a fresh run
 typedef struct
 {
@@ -15,38 +17,17 @@ typedef struct
     int64_t event_offset; // in bytes
 } TickGroup;
 
-// the notes before a tick group are not stored per group (that was 8 of the 24 bytes of every group), only before
+// the notes before a tick group are not stored per group, only before
 // every NOTE_ANCHOR_STRIDE-th one. Notes_Before counts the rest from eventArr, at most STRIDE - 1 groups of it
-#define NOTE_ANCHOR_SHIFT 6
+#define NOTE_ANCHOR_SHIFT 8
 #define NOTE_ANCHOR_STRIDE (1 << NOTE_ANCHOR_SHIFT)
 
-// ---- the tick groups ----------------------------------------------------------------------------------------
-// the groups (tick, start offset in eventArr) are 16 bytes each as a TickGroup array, and in a file with a billion
-// ticks that is more than the events. so once the merge is done they are kept packed (the parser builds a TickGroup array
-// first and calls Timing_Compact, which frees it): groups in blocks of TIMING_BLOCK, the first of a block as it is in
-// the block tables, the others as the distance from the group before it, tick and offset, each as a LEB128 varint (7 bits
-// per byte, bit 7 set when more follow). a group in a file of constant deltas takes 2 or 3 bytes
-// there is one entry more than there are groups, the end: tick INT64_MAX, offset the size of the stream
-//
-// groups are read through a TimingCursor. it holds one group, Timing_Next steps to the next, Timing_Seek jumps to any
-// (at most TIMING_BLOCK - 1 steps), Timing_FindTick finds a tick. a cursor is only good for what it was made from, a
-// thread can have as many as it likes
-#define TIMING_BLOCK_SHIFT NOTE_ANCHOR_SHIFT // the note anchors are on block starts, so Notes_Before starts from a table
-#define TIMING_BLOCK (1 << TIMING_BLOCK_SHIFT)
-typedef struct
-{
-    const uint8_t* p;   // the varints of the group after idx
-    int64_t idx;
-    int64_t tick;
-    int64_t off;
-} TimingCursor;
-extern uint8_t* tmStream;
-extern int64_t* tmAnchorTick;
-extern int64_t* tmAnchorOff;
-extern uint64_t* tmAnchorPos; // byte position in tmStream of the varints of the group after the block's first
-extern int64_t tmTotalBytes;  // size of the event stream
-
-static inline const uint8_t* tm_get(const uint8_t* p, uint64_t* out)
+// ---- pairs of small numbers ---------------------------------------------------------------------------------
+// the tables that have an entry per group are bigger than the events in some files, so an entry is a pair of numbers in as few bytes as it
+// takes: a byte with 4 bits of each, 15 means that the rest (what is over 15) follows as a LEB128 varint (7 bits per byte, bit 7 set
+// when more follow), the one of the high half first
+#define PAIR_MAX 21 // bytes of the longest pair
+static inline const uint8_t* varint_get(const uint8_t* p, uint64_t* out)
 {
     uint64_t v = *p++;
     if (__builtin_expect(v >= 0x80, 0))
@@ -60,6 +41,57 @@ static inline const uint8_t* tm_get(const uint8_t* p, uint64_t* out)
     return p;
 }
 
+static inline uint8_t* varint_put(uint8_t* p, uint64_t v)
+{
+    while (v >= 0x80) { *p++ = (uint8_t)(v | 0x80); v >>= 7; }
+    *p++ = (uint8_t)v;
+    return p;
+}
+
+static inline const uint8_t* pair_get(const uint8_t* p, uint64_t* high, uint64_t* low)
+{
+    uint64_t h = *p >> 4, l = *p & 15, v;
+    p++;
+    if (h == 15) { p = varint_get(p, &v); h += v; }
+    if (l == 15) { p = varint_get(p, &v); l += v; }
+    *high = h;
+    *low = l;
+    return p;
+}
+
+static inline uint8_t* pair_put(uint8_t* p, uint64_t high, uint64_t low)
+{
+    *p++ = (uint8_t)((high < 15 ? high : 15) << 4 | (low < 15 ? low : 15));
+    if (high >= 15) p = varint_put(p, high - 15);
+    if (low >= 15) p = varint_put(p, low - 15);
+    return p;
+}
+
+// ---- the tick groups ----------------------------------------------------------------------------------------
+// a file can have a billion ticks with events, so the groups (tick, start offset in eventArr) are packed, by the merge in the parser
+// already: they are in blocks of TIMING_BLOCK, the first of a block as it is in the block tables, the others as a pair, the distance in
+// ticks and in bytes from the group before it, both less 1. in most files that is 1 to 3 bytes
+// there is one entry more than there are groups, the end: tick INT64_MAX, offset the size of the stream
+//
+// groups are read through a TimingCursor. it holds one group, Timing_Next steps to the next, Timing_Seek jumps to any
+// (at most TIMING_BLOCK - 1 steps), Timing_FindTick finds a tick. a cursor is only good for what it was made from, a
+// thread can have as many as it likes
+#define TIMING_BLOCK_SHIFT NOTE_ANCHOR_SHIFT // the note anchors are on block starts, so Notes_Before starts from a table
+#define TIMING_BLOCK (1 << TIMING_BLOCK_SHIFT)
+typedef struct
+{
+    const uint8_t* p;   // the pair of the group after idx
+    int64_t idx;
+    int64_t tick;
+    int64_t off;
+} TimingCursor;
+extern uint8_t* tmStream;
+extern int64_t* tmAnchorTick;
+extern int64_t* tmAnchorOff;
+extern uint64_t* tmAnchorPos; // byte position in tmStream of the pair of the group after the block's first
+extern int64_t tmBlocks, tmStreamBytes;
+extern int64_t tmTotalBytes;  // size of the event stream
+
 static inline void Timing_Next(TimingCursor* c)
 {
     c->idx++;
@@ -72,9 +104,19 @@ static inline void Timing_Next(TimingCursor* c)
         return;
     }
     uint64_t dt, doff;
-    c->p = tm_get(tm_get(c->p, &dt), &doff);
-    c->tick += (int64_t)dt;
-    c->off += (int64_t)doff;
+    c->p = pair_get(c->p, &dt, &doff);
+    c->tick += (int64_t)dt + 1;
+    c->off += (int64_t)doff + 1;
+}
+
+// reads the head of a run: its status and third byte as they are in a midi message. returns where its notes start
+static inline __attribute__((always_inline)) const uint8_t* ev_head(const uint8_t* p, uint32_t* st, uint32_t* third)
+{
+    const uint32_t s = *p++;
+    if (s < 0x90) { *st = s; *third = 64; }
+    else if (s >= 0xF0) { *st = s - 0x60; *third = 127; }
+    else { *st = s; *third = *p++; }
+    return p;
 }
 
 // walks the runs in [p, end) of eventArr: RUN is executed once per run, before its events, with the run's status and
@@ -85,37 +127,56 @@ static inline void Timing_Next(TimingCursor* c)
         const uint8_t* ev_end_ = (end);                                        \
         while (ev_p_ < ev_end_)                                                \
         {                                                                      \
-            const uint32_t st = ev_p_[0];                                      \
-            const uint32_t third = ev_p_[1];                                   \
-            ev_p_ += 2;                                                        \
+            uint32_t st, third;                                                \
+            ev_p_ = ev_head(ev_p_, &st, &third);                               \
             RUN                                                                \
-            uint8_t ev_n_;                                                     \
             do {                                                               \
-                ev_n_ = *ev_p_++;                                              \
-                const uint32_t key = ev_n_ & 0x7F;                             \
+                const uint32_t key = *ev_p_++;                                 \
                 BODY                                                           \
-            } while (!(ev_n_ & 0x80));                                         \
+            } while (!(*ev_p_ & 0x80));                                        \
         }                                                                      \
     } while (0)
 
-// the track index: one run per (tick, track) group, in event order, covering eventArr back to back. a run is 4 bytes, its
-// size in bytes (runs) and the track it belongs to (tracks). a group that is too big for that is several runs. the start offset of a
-// run is not stored, it is the sum of the sizes before it, so one anchor (the start offset of every TG_ANCHOR-th run) is kept
-// for random access
-#define TG_ANCHOR 64
+// the track index: one entry per (tick, track) group, in event order, covering eventArr back to back: a pair of the track, as the
+// distance from the one of the entry before it (zigzag: 0, -1, 1, -2 .. are 0, 1, 2, 3 ..), and the size of the group in bytes, less 1. a
+// group can be in several pieces with an entry each. every TG_ANCHOR-th entry has an anchor for random access, and its track is the
+// distance from 0
+#define TG_ANCHOR 256
+typedef struct
+{
+    int64_t off;        // where the group starts in eventArr
+    int64_t pos;        // where the entry is in data
+} TrackAnchor;
 typedef struct 
 {
-    uint16_t* runs;
-    uint16_t* tracks;
-    int64_t* anchors;   // anchors[i] = start offset of run i * TG_ANCHOR
-    int64_t count;      // number of runs
+    uint8_t* data;      // NULL: there is no index
+    TrackAnchor* anchors;
+    int64_t count;      // number of entries
+    int64_t bytes;      // of data
 } TrackGroupArr;
+
+// reads the index: it is at entry i, whose group is of track and ends at end
+typedef struct
+{
+    const uint8_t* p;
+    int64_t i, end;
+    uint32_t track;
+} TrackCursor;
+
+static inline void tg_next(TrackCursor* c)
+{
+    uint64_t z, size;
+    c->p = pair_get(c->p, &z, &size);
+    if ((++c->i & (TG_ANCHOR - 1)) == 0) c->track = 0;
+    c->track += (uint32_t)(z >> 1) ^ (0u - (uint32_t)(z & 1));
+    c->end += (int64_t)size + 1;
+}
 
 extern uint8_t* eventArr;
 // ---- reading eventArr ---------------------------------------------------------------------------------------
 // everything that reads the events goes through an EvReader: ev_base(&reader, from, to) returns a pointer b such that
-// b[off] is the byte at offset off of the stream, for every off in [from, to) (and a few bytes after, a decoder may
-// look ahead). b is only good until the next ev_base on the same reader, every thread has its own reader. a reader
+// b[off] is the byte at offset off of the stream, for every off in [from, to), and at to is a byte with bit 7 set, the end of
+// the last run (a decoder may look at a few more). b is only good until the next ev_base on the same reader, every thread has its own reader. a reader
 // starts as {0}. ev_present() tells if a file is loaded
 //
 // with -DZSTD_EVENTS the stream is not kept raw: it is cut in blocks of EV_BLOCK bytes, each compressed with zstd, and
@@ -158,23 +219,17 @@ static inline int Events_Present(void) { return eventArr != NULL; }
 static inline void Events_Free(void) {}
 #endif
 
-// last run starting at or before targetOffset (0 when there is none), its start offset goes to *start
-static inline int64_t tg_find(const TrackGroupArr* tg, int64_t targetOffset, int64_t* start)
+// puts the cursor on the entry of the group that has offset
+static inline void tg_seek(TrackCursor* c, const TrackGroupArr* tg, int64_t offset)
 {
-    int64_t anchors = (tg->count + TG_ANCHOR - 1) / TG_ANCHOR;
-    int64_t low = 0, high = anchors - 1, a = 0;
-    while (low <= high)
+    int64_t low = 0, high = (tg->count - 1) / TG_ANCHOR;
+    while (low < high) // the last anchor at or before offset
     {
-        int64_t mid = low + (high - low) / 2;
-        if (tg->anchors[mid] <= targetOffset) { a = mid; low = mid + 1; }
-        else high = mid - 1;
+        const int64_t mid = low + (high - low + 1) / 2;
+        if (tg->anchors[mid].off <= offset) low = mid; else high = mid - 1;
     }
-    int64_t i = a * TG_ANCHOR, off = tg->anchors[a];
-    int64_t end = i + TG_ANCHOR < tg->count ? i + TG_ANCHOR : tg->count;
-    while (i + 1 < end && off + tg->runs[i] <= targetOffset)
-        off += tg->runs[i++];
-    *start = off;
-    return i;
+    *c = (TrackCursor){tg->data + tg->anchors[low].pos, low * TG_ANCHOR - 1, tg->anchors[low].off, 0};
+    do tg_next(c); while (c->end <= offset && c->i + 1 < tg->count);
 }
 
 typedef struct 
@@ -215,7 +270,6 @@ typedef struct
 } SysExEvent;
 
 
-extern TickGroup* timingArr; // only while loading, then Timing_Compact frees it and it is NULL
 extern uint64_t* noteAnchor; // noteAnchor[k]: note ons before tick group k * NOTE_ANCHOR_STRIDE
 extern uint8_t* eventArr;
 extern TrackGroupArr trackGroups;
@@ -234,10 +288,8 @@ extern const char* filename;
 extern int filename_len;
 // note ons in the tick groups before idx (the whole file for idx >= activetickcount)
 int64_t Notes_Before(int64_t idx);
-// fills noteAnchor from the finished stream (after Timing_Compact)
+// fills noteAnchor from the finished stream
 void Notes_BuildAnchors(void);
-// packs timingArr (activetickcount groups and the end entry, set here from totalBytes), frees it
-void Timing_Compact(int64_t totalBytes);
 void Timing_Free(void);
 int Timing_Present(void);
 int64_t Timing_Bytes(void);                               // what the packed groups take

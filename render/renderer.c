@@ -101,7 +101,7 @@ static void pitch_apply(const BendEvent* e)
             else if (s->sel[0] == 0 && s->sel[1] == 2) s->coarse = (int8_t)(s->data[0] - 64);                  // semitones
             break;
     }
-    const uint32_t track = trackGroups.runs ? e->key >> 4 : 0; // without the track index every note is of track 0
+    const uint32_t track = trackGroups.data ? e->key >> 4 : 0; // without the track index every note is of track 0
     const uint32_t id = ((track & 15) << 4) | (e->key & 15);
     pitchOut[id] = ((float)((int)s->bend - 8192) / 8192.0f) * s->range + (float)s->coarse + (float)((int)s->fine - 8192) / 8192.0f;
     glideSec[id] = s->portaOn ? (float)(s->portaTime * s->portaTime) / (127.0f * 127.0f) * PortamentoSeconds : 0.0f;
@@ -203,30 +203,28 @@ static void __attribute__((noinline)) apply_porta(int64_t tick)
     {
         const BendEvent* e = &bendArr[portaNext];
         if (e->type == 84)
-            gkInfo[gk_block(trackGroups.runs ? e->key >> 4 : 0, e->key & 15)].src = (uint8_t)e->value;
+            gkInfo[gk_block(&grid, trackGroups.data ? e->key >> 4 : 0, e->key & 15)].src = (uint8_t)e->value;
     }
 }
 
 // the events of one track at one tick
-static inline __attribute__((always_inline)) void note_events(const uint8_t* p, const uint8_t* end, uint32_t track, uint32_t tick)
+static inline __attribute__((always_inline)) void note_events(Decoder* d, const uint8_t* p, const uint8_t* end, uint32_t track, uint32_t tick)
 {
     if (UNLIKELY(portaNext < bendCount && bendArr[portaNext].tick <= (int64_t)tick)) apply_porta(tick);
     while (p < end)
     {
-        const uint32_t st = p[0], velocity = p[1];
-        p += 2;
-        uint8_t b;
+        uint32_t st, velocity;
+        p = ev_head(p, &st, &velocity);
         if ((st & 0xE0) != 0x80) // not a note
         {
-            while (!(*p++ & 0x80)) {}
+            do p++; while (!(*p & 0x80));
             continue;
         }
-        const uint32_t block = gk_block(track, st & 0x0F);
-        GridKey* keys = gkKeys + (size_t)block * 128;
+        const uint32_t block = gk_block(d, track, st & 0x0F);
+        GridKey* keys = d->keys + (size_t)block * 128;
         GridBlock* info = &gkInfo[block];
         do {
-            b = *p++;
-            const uint32_t key = b & 0x7F;
+            const uint32_t key = *p++;
             GridKey* k = &keys[key];
             if ((st & 0xF0) == 0x80)
             {
@@ -268,7 +266,7 @@ static inline __attribute__((always_inline)) void note_events(const uint8_t* p, 
             info->src = 0xFF;
             info->last = (uint8_t)key;
             notes[noteN++] = (Note){(int32_t)tick, 0, glide << 24 | (uint32_t)info->color << 16 | key << 8 | velocity};
-        } while (!(b & 0x80));
+        } while (!(*p & 0x80));
     }
 }
 
@@ -299,8 +297,8 @@ static void notes_compact(int viewStart)
 #endif
         n++;
     }
-    for (size_t i = 0; i < (size_t)gkBlocks * 128; i++)
-        if (KEY_SOUNDS(gkKeys[i])) gkKeys[i].start = note_moved(moved, gkKeys[i].start);
+    for (size_t i = 0; i < (size_t)grid.blocks * 128; i++)
+        if (KEY_SOUNDS(grid.keys[i])) grid.keys[i].start = note_moved(moved, grid.keys[i].start);
     noteN -= (count - n) << CHUNK_SHIFT;
     free(moved);
 }
@@ -308,20 +306,24 @@ static void notes_compact(int viewStart)
 // brings the notes to the view. from: where to start when they can't go on from the frame before
 static void notes_update(int viewStart, int viewEnd, int64_t from)
 {
-    static int lastViewStart;
-    if (!notesValid || viewStart < lastViewStart)
+    static int lastViewStart, lastViewEnd;
+    int64_t jump = -1;
+    if (notesValid && viewStart > lastViewEnd) jump = walk_jump(&grid, viewStart);
+    else walkJumps = 0;
+    if (!notesValid || viewStart < lastViewStart || jump >= 0)
     {
-        grid_silence();
+        grid_silence(&grid);
         for (uint32_t i = 0; i < gkBlocks; i++)
             gkInfo[i].last = gkInfo[i].src = 0xFF;
         noteN = 0;
         noteCompactAt = 1 << 16;
-        portaNext = 0;
-        walk_seek(from);
+        if (jump < 0) portaNext = 0;
+        walk_seek(&grid, jump < 0 ? from : jump);
         notesValid = 1;
     }
-    walk_to(viewEnd, note_events);
+    walk_to(&grid, viewEnd, note_events);
     lastViewStart = viewStart;
+    lastViewEnd = viewEnd;
     if (noteN < noteCompactAt) return;
     notes_compact(viewStart);
     noteCompactAt = noteN + noteN / 2 + (1 << 16);
@@ -524,14 +526,14 @@ static void grid_restart(int64_t t, int64_t from)
         }
         from++;
     }
-    grid_silence();
+    grid_silence(&grid);
     for (int k = 0; k < 128; k++)
         for (int i = 0; i < n[k]; i++)
         {
-            gkKeys[held[k][i].slot] = (GridKey){held[k][i].start, KEY_ONE | velocity[k][i]};
-            go_push((uint32_t)k, held[k][i].slot, held[k][i].start);
+            grid.keys[held[k][i].slot] = (GridKey){held[k][i].start, KEY_ONE | velocity[k][i]};
+            go_push(&grid, (uint32_t)k, held[k][i].slot, held[k][i].start);
         }
-    walk_seek(from);
+    walk_seek(&grid, from);
 }
 
 // the start of the oldest note at the left edge
@@ -555,13 +557,23 @@ static void grid_update(int viewStart, int64_t originPx, int64_t from)
     {
         if (stationarynotes)
         {
-            if (gridViewStart == viewStart && stretch_same(&gridStretch, &stretch)) return;
+            if (gridViewStart == viewStart && stretch_same(&gridStretch, &stretch)) first = W;
         }
         else if (originPx >= gridEnd - W)
             first = (int)MAX(gridEnd - originPx, 0);
     }
+    if (first > 0) walkJumps = 0;
     if (first == W) return;
     const int64_t t0 = column_tick(first, viewStart, originPx);
+    if (first == 0 && gridValid)
+    {
+        const int64_t jump = gcTick[grid_row(gcW - 1)] < t0 ? walk_jump(&grid, t0) : -1;
+        if (jump >= 0)
+        {
+            from = jump;
+            gridValid = 0; // nothing of the old view is of use
+        }
+    }
     // the decoder is at the last column of the grid, it can go on when the first new one is not before that
     if (!gridValid || gcTick[grid_row(gcW - 1)] > t0)
         grid_restart(t0, from);
@@ -720,7 +732,7 @@ void Renderer_Dispose(void)
     forget_file();
     notes_free();
     cols_resize(0);
-    ev_reader_free(&walkReader);
+    ev_reader_free(&grid.reader);
     const GLuint textures[] = { paletteTex, gridTex, gridLitTex }, buffers[] = { noteVBO, frameUBO }, arrays[] = { emptyVAO, noteVAO };
     glDeleteTextures(3, textures);
     glDeleteBuffers(2, buffers);
@@ -730,8 +742,9 @@ void Renderer_Dispose(void)
     glDeleteProgram(cursorShader);
 }
 
-void Renderer_Render(int32_t tick, int pad)
+void Renderer_Render(double now, int pad) // now: the tick of the cursor, it can be between two
 {
+    const int32_t tick = (int32_t)now;
     if (!midiloaded || !isInitialized || !Timing_Present() || fbWidth <= 0 || fbHeight <= 2 * pad) return;
 
     if (paletteUploadPending)
@@ -740,6 +753,7 @@ void Renderer_Render(int32_t tick, int pad)
     float viewFrac = 0.0f;
     int64_t originPx = 0;
     int viewStart;
+    double start = 0.0;
     stretch.n = 0;
     if (stationarynotes)
     {
@@ -757,21 +771,21 @@ void Renderer_Render(int32_t tick, int pad)
     {
         // zoom keys and dynamic scroll can push this to 0 (division by zero below) or overflow int math
         WindowTicks = MAX(1, MIN(WindowTicks, MAX_WINDOW_TICKS));
-        viewStart = (tick - (WindowTicks >> 1));
+        start = MAX(0.0, MIN(now - (WindowTicks >> 1), (double)maxTick));
+        viewStart = (int)start;
     }
-    viewStart = MAX(0, MIN(viewStart, maxTick));
     if (!stationarynotes)
     {
         // the view starts on a whole pixel (a little left of where it was asked to), so the picture of the frame before is the
         // same one shifted by whole pixels. the shader gets the part of a tick that is over as uViewFrac
-        originPx = (int64_t)((double)viewStart * fbWidth / WindowTicks); // not negative, so this is the floor
+        originPx = (int64_t)(start * fbWidth / WindowTicks); // not negative, so this is the floor
         const double origin = (double)originPx * WindowTicks / fbWidth;
         viewStart = (int)origin;
         viewFrac = (float)(origin - viewStart);
     }
     int viewEnd = MIN(viewStart + WindowTicks + (viewFrac > 0.0f), maxTick);
 
-    const float cursorX = stretch.n > 0 ? stretch_x(&stretch, tick) : ((float)(tick - viewStart) - viewFrac) * (2.0f / WindowTicks) - 1.0f;
+    const float cursorX = stretch.n > 0 ? stretch_x(&stretch, now) : ((float)(now - viewStart) - viewFrac) * (2.0f / WindowTicks) - 1.0f;
     const float yBottom = -1.0f + 2.0f * pad / fbHeight;
     const float yTop = 1.0f - 2.0f * pad / fbHeight;
 

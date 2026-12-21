@@ -23,6 +23,50 @@ static TempoEvent* g_tempo_cursor = NULL;
 static RollingAvg mnps_avg = {0};
 volatile int64_t timing_idx = 0; // the tick group the playback thread is at, the stats read it
 
+// ---- the clock for the screen ---------------------------------------------------------------------------------------------
+// the thread sleeps between the notes and its clock stands still meanwhile, which makes a scroll that goes by it uneven. but
+// until the next tempo event the tick is a straight line over time. that line is written down when it changes (tempo, seek,
+// pause, a stall), not every time around the loop, and whoever draws works out where on it a frame is
+static struct { _Atomic double time, tick, scale, end; } line; // end: the tick of the next tempo event, the line ends there
+static atomic_uint lineSeq;  // odd while it is written. only the playback thread writes
+static int lineMoved;        // the line is not right anymore
+static _Atomic int64_t unsent; // the first tick whose events are not sent yet. the screen does not go past it, so what it shows is
+                               // where playback really is: when a pile of events takes long the picture goes on as they are sent
+#define PUT(to, v) atomic_store_explicit(&(to), (v), memory_order_relaxed)
+#define GET(from) atomic_load_explicit(&(from), memory_order_relaxed)
+
+static void line_put(double scale, double end)
+{
+    const unsigned seq = GET(lineSeq);
+    PUT(lineSeq, seq + 1);
+    atomic_thread_fence(memory_order_release);
+    PUT(line.time, now);
+    PUT(line.tick, tick);
+    PUT(line.scale, scale);
+    PUT(line.end, end);
+    atomic_store_explicit(&lineSeq, seq + 2, memory_order_release);
+    lineMoved = 0;
+}
+
+double clock_visual(void)
+{
+    double time, from, scale, end, looked;
+    unsigned seq;
+    __atomic_load(&last, &looked, __ATOMIC_ACQUIRE); // before the line: it is stored after it
+    do {
+        seq = atomic_load_explicit(&lineSeq, memory_order_acquire);
+        time = GET(line.time);
+        from = GET(line.tick);
+        scale = GET(line.scale);
+        end = GET(line.end);
+        atomic_thread_fence(memory_order_acquire);
+    } while ((seq & 1) || seq != GET(lineSeq));
+    if (scale == 0.0) return from;
+    // when the playback thread hangs its clock goes on by onesixtyh at most, so this one waits there too
+    const double t = MIN(get_time(), looked + onesixtyh) - time;
+    return MIN(MIN(from + MAX(t, 0.0) * scale, end), (double)GET(unsent));
+}
+
 static void wait_for_next_tick(int64_t due)
 {
     double ticks_to_due = (double)due - tick;
@@ -56,13 +100,17 @@ static void wait_for_next_tick(int64_t due)
 
 void clock_start(void)
 {
-    last = get_time();
+    now = get_time();
+    __atomic_store(&last, &now, __ATOMIC_RELEASE);
     bpm = 120.0;
     tick = 0.0;
     current_clock = 0;
     tickscale = (bpm * ppq) / 60.0;
     paused = 0;
     atomic_store(&pending_skip, 0);
+    PUT(unsent, INT64_MAX);
+    line_put(0.0, 0.0);
+    lineMoved = 1; // it stands until the first look at the clock
 }
 
 void SetBPM(int32_t microsec)
@@ -84,23 +132,34 @@ static void resync_tempo_cursor(void)
     }
 }
 
-static inline double clock_getTick(void)
+// tick, brought to now
+static inline double clock_advance(void)
 {
     if (pending_skip)
     {
         tick = MAX(0.0, tick + (double)pending_skip);
         resync_tempo_cursor();
         pending_skip = 0;
+        lineMoved = 1;
     }
     now = get_time();
     delta = now - last;
-    last = now;
-    if (paused) { os_sleep_ms(1); return tick; }
+    static int waspaused;
+    const int stop = paused, stopped = waspaused;
+    waspaused = stop;
+    if (stop && stopped)
+    {
+        if (lineMoved) line_put(0.0, 0.0);
+        os_sleep_ms(1);
+        return tick;
+    }
+    if (UNLIKELY(stop != stopped || delta > onesixtyh)) lineMoved = 1; // when it stops the time up to now still counts, it was on the screen
     double remaining = MIN(delta, onesixtyh);
     const double advance = remaining * tickscale;
     if (g_tempo_cursor->tick - tick > advance)
     {
         tick += advance;
+        if (UNLIKELY(lineMoved)) line_put(stop ? 0.0 : tickscale, (double)g_tempo_cursor->tick);
         return tick;
     }
     while (remaining > 0.0)
@@ -118,7 +177,15 @@ static inline double clock_getTick(void)
         SetBPM(g_tempo_cursor->microsec);
         g_tempo_cursor++;
     }
+    line_put(stop ? 0.0 : tickscale, (double)g_tempo_cursor->tick);
     return tick;
+}
+
+static inline double clock_getTick(void)
+{
+    const double t = clock_advance();
+    __atomic_store(&last, &now, __ATOMIC_RELEASE);
+    return t;
 }
 
 void clock_skip(double ticks)
@@ -128,17 +195,8 @@ void clock_skip(double ticks)
 
 void clock_pause(void)
 {
-    if(!paused)
-    {
-        clock_getTick();
-        paused = 1;
-        AllNotesOFF();
-    }
-    else 
-    {
-        last = get_time();
-        paused = 0;
-    }
+    paused = !paused; // the playback thread sees it within MAX_SLEEP_US
+    if (paused) AllNotesOFF();
 }
 
 void update_playback_stats(double sdt)
@@ -209,6 +267,9 @@ void Playback_StopAndWait(void)
         os_sleep_ms(1);
 }
 
+// about as much as is sent at once. straight to the synth nothing is won by a big piece, and the screen gets to know after each
+#define SEND_BYTES (RINGBUFFER_SIZE / 8)
+#define SEND_BYTES_DIRECT 1024
 void StartPlayback(int singlethread)
 {
     if (!midiloaded)
@@ -246,6 +307,7 @@ void StartPlayback(int singlethread)
         tick = second.tick - ppq;
         resync_tempo_cursor();
     }
+    const int64_t piece = singlethread ? SEND_BYTES_DIRECT : SEND_BYTES;
     while(!stopping)
     {
         int64_t clock = (int64_t)clock_getTick();
@@ -262,17 +324,24 @@ void StartPlayback(int singlethread)
         }
         while (timing.tick <= clock)
         {
-            const int64_t due = timing.tick;
-            Timing_Next(&timing);
-            int64_t count = timing.off;
+            // all that is due goes out as one piece, in some files thousands of ticks are due every time
+            do {
+                const int64_t block = (timing.idx >> TIMING_BLOCK_SHIFT) + 1;
+                if (block < tmBlocks && tmAnchorTick[block] <= clock && tmAnchorOff[block] - played <= piece)
+                    Timing_Seek(&timing, block << TIMING_BLOCK_SHIFT);
+                else
+                    Timing_Next(&timing);
+            } while (timing.tick <= clock && timing.off - played < piece);
+            const int64_t count = timing.off;
             const uint8_t* eventptr = ev_base(&reader, played, count);
             if (!singlethread)
                 Sound_Send(eventptr + played, eventptr + count);
             else
                 EV_RUNS(eventptr + played, eventptr + count, st, third, key, const uint32_t head = st | (third << 16);, KDMAPI_SendDirectData(head | (key << 8)););
             played = count;
-            current_clock = due;
             timing_idx = timing.idx;
+            PUT(unsent, timing.tick);
+            current_clock = MIN(timing.tick, clock);
         }
         while (sysex->tick <= clock)
         {

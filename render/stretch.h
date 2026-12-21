@@ -57,7 +57,7 @@ static inline void stretch_build(Stretch* s, int64_t first, int64_t bars, int64_
 }
 
 // x in -1 .. 1 across the page, what the vertex shader does
-static inline float stretch_x(const Stretch* s, int64_t tick)
+static inline float stretch_x(const Stretch* s, double tick)
 {
     int g = 0;
     for (int k = 1; k < s->n; k++)

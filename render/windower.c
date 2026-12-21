@@ -281,6 +281,7 @@ void Window_Run(const char* filepath)
 {
     Renderer_Init();
     Text_Init();
+    trackcolors = 1;
     if (filepath != NULL && LoadMIDI(filepath))
     {
         Renderer_InitForMIDI();
@@ -290,9 +291,10 @@ void Window_Run(const char* filepath)
 
     glfwSetDropCallback(win, drop_callback);
     glfwSetFramebufferSizeCallback(win, fb_resize_callback); 
+    glfwGetFramebufferSize(win, &fbWidth, &fbHeight); // there may be no resize event at the start
+    glViewport(0, 0, fbWidth, fbHeight);
     glfwSwapInterval(vsync);
     RollingAvg fpsavg = {0};
-    trackcolors = 1;
     double smoothed_fps = 0.0;
     last_time = get_time();
     
@@ -305,7 +307,7 @@ void Window_Run(const char* filepath)
 
         StationaryBars = MAX((int)scrollfactor, 1);
         if (midiloaded)
-            Renderer_Render(current_clock, PAD);
+            Renderer_Render(clock_visual(), PAD);
 
         if (dynascroll)
             WindowTicks = (int)(tickscale * scrollfactor);

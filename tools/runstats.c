@@ -60,15 +60,14 @@ static void do_group(const uint8_t* p, const uint8_t* end, uint32_t* prevLen)
     int nr = 0;
     while (p < end)
     {
-        uint32_t st = p[0], third = p[1]; p += 2;
+        uint32_t st, third; const uint8_t* h = p; p = ev_head(p, &st, &third); const uint64_t head = (uint64_t)(p - h);
         const uint8_t* s = p; uint64_t lo = 0, hi = 0; uint32_t n = 0, asc = 1, prev = 0;
-        uint8_t b;
         int ci = ((st & 0xF0) == 0x90) ? 0 : ((st & 0xF0) == 0x80) ? 1 : 2;
-        do { b = *p++; uint32_t k = b & 0x7F; if (n && k <= prev) asc = 0; if (n && k == prev) adjDup[ci]++; prev = k; cnt[k]++; if (k < 64) lo |= 1ULL << k; else hi |= 1ULL << (k - 64); n++; } while (!(b & 0x80));
+        do { uint32_t k = *p++; if (n && k <= prev) asc = 0; if (n && k == prev) adjDup[ci]++; prev = k; cnt[k]++; if (k < 64) lo |= 1ULL << k; else hi |= 1ULL << (k - 64); n++; } while (!(*p & 0x80));
         for (const uint8_t* q = s; q < p; q++) { uint32_t k = *q & 0x7F; if (cnt[k]) { uint32_t m = cnt[k]; if (m > 17) m = 17; mult[ci][m]++; multAll[m]++; uniqTotal++; cnt[k] = 0; } }
         { uint32_t hh = (st << 8) | third; hdrHist[hh]++; prevHdrHist[prevHdr]++; ht_add(((uint64_t)prevHdr << 16) | hh); prevHdr = hh; }
         int c = ((st & 0xF0) == 0x90) ? 0 : ((st & 0xF0) == 0x80) ? 1 : 2;
-        cls[c].runs++; cls[c].events += n; cls[c].bytes += 2 + n;
+        cls[c].runs++; cls[c].events += n; cls[c].bytes += head + n;
         lenhist[bucket(n)]++; if (n <= 16) exact[n]++;
         if (n == 1) len1++;
         lastLenTot++; lastLenHit += (n == *prevLen); *prevLen = n;
@@ -112,18 +111,20 @@ int main(int argc, char** argv)
         }
         return 0;
     }
+    trackcolors = 1;
     LoadMIDI(argv[1]);
     if (!eventArr || activetickcount == 0) { puts("nothing loaded"); return 1; }
     const uint8_t* ev = eventArr;
     int64_t total = Timing_OffsetAt(activetickcount);
     uint32_t prevLen = 0;
-    if (trackGroups.runs && trackGroups.count > 0)
+    if (trackGroups.count > 0)
     {
-        int64_t off = 0;
-        for (int64_t g = 0; g < trackGroups.count; g++)
+        TrackCursor c;
+        tg_seek(&c, &trackGroups, 0);
+        for (int64_t off = 0; ; off = c.end, tg_next(&c))
         {
-            do_group(ev + off, ev + off + trackGroups.runs[g], &prevLen);
-            off += trackGroups.runs[g];
+            do_group(ev + off, ev + c.end, &prevLen);
+            if (c.i + 1 >= trackGroups.count) break;
         }
     }
     else { puts("(no track index: the whole file is treated as one group)"); do_group(ev, ev + total, &prevLen); }
@@ -135,7 +136,7 @@ int main(int argc, char** argv)
         bytes / 1048576.0, (unsigned long)evs, (unsigned long)runs, (double)evs / runs, (unsigned long)groups, 100.0 * multiRunGroups / groups);
     const char* nm[3] = {"note on", "note off", "other"};
     for (int c = 0; c < 3; c++)
-        if (cls[c].runs) printf("  %-8s runs %12lu  events %12lu  avg len %.2f  header share of its bytes %.1f%%\n", nm[c], (unsigned long)cls[c].runs, (unsigned long)cls[c].events, (double)cls[c].events / cls[c].runs, 100.0 * 2 * cls[c].runs / cls[c].bytes);
+        if (cls[c].runs) printf("  %-8s runs %12lu  events %12lu  avg len %.2f  header share of its bytes %.1f%%\n", nm[c], (unsigned long)cls[c].runs, (unsigned long)cls[c].events, (double)cls[c].events / cls[c].runs, 100.0 * (cls[c].bytes - cls[c].events) / cls[c].bytes);
     printf("\nrun length (events):\n  ");
     for (int n = 1; n <= 16; n++) printf("%d:%.1f%% ", n, 100.0 * exact[n] / runs);
     printf("\n  buckets 17-32 .. : "); for (int b = 6; b < 18; b++) if (lenhist[b]) printf("<=%d:%.2f%% ", 1 << (b - 1), 100.0 * lenhist[b] / runs);
@@ -171,7 +172,7 @@ int main(int argc, char** argv)
     printf("  copies per distinct key: %.2f bits\n", hm);
     double ideal = (2.0 * runs + (bitsFirst + bitsDelta + (double)uniqTotal * hm) / 8.0);
     double idealH = ((double)runs * hcond + (bitsFirst + bitsDelta + (double)uniqTotal * hm) / 8.0 * 8.0) / 8.0;
-    printf("\nestimated event bytes (headers stay 2 bytes/run, keys change):\n");
+    printf("\nestimated event bytes (2 byte headers, keys change):\n");
     printf("  now                              %8.1f MB\n", bytes / 1048576.0);
     printf("  hybrid: 16-byte bitmap when it is shorter (no duplicates, run > 16 keys): %8.1f MB  (%lu runs qualify)\n", (2.0 * runs + bitmapBytes + (double)(evs - curBytesBig)) / 1048576.0, (unsigned long)bitmapWins);
     printf("  sorted + distinct keys gap coded + copy counts, at the entropy limit (2-byte headers):     %8.1f MB\n", ideal / 1048576.0);

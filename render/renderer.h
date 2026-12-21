@@ -7,7 +7,7 @@ void Renderer_Init(void);
 void Renderer_InitForMIDI(void);
 void Renderer_ResetForUnload(void);
 void Renderer_Dispose(void);
-void Renderer_Render(int32_t tick, int pad);
+void Renderer_Render(double now, int pad);
 
 extern int WindowTicks;
 extern int NotesDrawnLastFrame;

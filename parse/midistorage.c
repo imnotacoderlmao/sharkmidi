@@ -3,13 +3,12 @@
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
-TickGroup* timingArr = NULL;
 uint8_t* tmStream = NULL;
 int64_t* tmAnchorTick = NULL;
 int64_t* tmAnchorOff = NULL;
 uint64_t* tmAnchorPos = NULL;
 int64_t tmTotalBytes = 0;
-static int64_t tmBlocks = 0, tmStreamBytes = 0;
+int64_t tmBlocks = 0, tmStreamBytes = 0;
 uint64_t* noteAnchor = NULL;
 uint8_t* eventArr = NULL;
 TrackGroupArr trackGroups = {0};
@@ -293,6 +292,7 @@ const uint8_t* ev_refill(EvReader* r, int64_t from, int64_t to)
     r->begin = b0 << EV_BLOCK_SHIFT;
     r->end = r->begin + (n << EV_BLOCK_SHIFT);
     if (r->end > totalBytes) r->end = totalBytes;
+    r->win[r->end - r->begin] = 0x80; // the last run ends here, see ev_base
     r->base = r->win - r->begin; // out of the allocation on purpose, only [begin, end) of it is ever used
     return r->base;
 }
@@ -305,92 +305,12 @@ void ev_reader_free(EvReader* r)
 }
 #endif
 
-static inline size_t tm_len(uint64_t v)
-{
-    return v ? (size_t)(70 - __builtin_clzll(v)) / 7 : 1; // bits / 7, rounded up
-}
-
-static inline uint8_t* tm_put(uint8_t* p, uint64_t v)
-{
-    while (v >= 0x80) { *p++ = (uint8_t)(v | 0x80); v >>= 7; }
-    *p++ = (uint8_t)v;
-    return p;
-}
-
-void Timing_Compact(int64_t totalBytes)
-{
-    if (timingArr == NULL) return;
-    timingArr[activetickcount] = (TickGroup){INT64_MAX, totalBytes};
-    const int64_t entries = activetickcount + 1;
-    const int64_t blocks = (entries + TIMING_BLOCK - 1) >> TIMING_BLOCK_SHIFT;
-    tmAnchorTick = (int64_t*)malloc((size_t)blocks * sizeof(int64_t));
-    tmAnchorOff = (int64_t*)malloc((size_t)blocks * sizeof(int64_t));
-    tmAnchorPos = (uint64_t*)malloc(((size_t)blocks + 1) * sizeof(uint64_t));
-    if (!tmAnchorTick || !tmAnchorOff || !tmAnchorPos)
-    {
-        // no memory for the tables: keep the groups as they are is not possible for the readers, so this is the end
-        fprintf(stderr, "out of memory for the tick group tables\n");
-        exit(1);
-    }
-    // pass 1: the size of every block (a block's varints are the ones of its groups but the first). then pass 2 writes them,
-    // so the stream is allocated at its exact size and both passes can run on all threads
-    #ifdef _OPENMP
-        #pragma omp parallel for schedule(static)
-    #endif
-    for (int64_t b = 0; b < blocks; b++)
-    {
-        const int64_t first = b << TIMING_BLOCK_SHIFT;
-        const int64_t last = first + TIMING_BLOCK < entries ? first + TIMING_BLOCK : entries;
-        tmAnchorTick[b] = timingArr[first].tick;
-        tmAnchorOff[b] = timingArr[first].event_offset;
-        uint64_t bytes = 0;
-        for (int64_t i = first + 1; i < last; i++)
-            bytes += tm_len((uint64_t)(timingArr[i].tick - timingArr[i - 1].tick)) + tm_len((uint64_t)(timingArr[i].event_offset - timingArr[i - 1].event_offset));
-        tmAnchorPos[b] = bytes; // the size for now, the position below
-    }
-    uint64_t pos = 0;
-    for (int64_t b = 0; b < blocks; b++)
-    {
-        const uint64_t size = tmAnchorPos[b];
-        tmAnchorPos[b] = pos;
-        pos += size;
-    }
-    tmAnchorPos[blocks] = pos;
-    tmStream = (uint8_t*)malloc((size_t)pos + 16); // a decoder never reads past the last varint, the spare bytes are for safety
-    if (!tmStream)
-    {
-        fprintf(stderr, "out of memory for the tick groups\n");
-        exit(1);
-    }
-    #ifdef _OPENMP
-        #pragma omp parallel for schedule(static)
-    #endif
-    for (int64_t b = 0; b < blocks; b++)
-    {
-        const int64_t first = b << TIMING_BLOCK_SHIFT;
-        const int64_t last = first + TIMING_BLOCK < entries ? first + TIMING_BLOCK : entries;
-        uint8_t* p = tmStream + tmAnchorPos[b];
-        for (int64_t i = first + 1; i < last; i++)
-        {
-            p = tm_put(p, (uint64_t)(timingArr[i].tick - timingArr[i - 1].tick));
-            p = tm_put(p, (uint64_t)(timingArr[i].event_offset - timingArr[i - 1].event_offset));
-        }
-    }
-    tmBlocks = blocks;
-    tmStreamBytes = (int64_t)pos;
-    tmTotalBytes = totalBytes;
-    free(timingArr);
-    timingArr = NULL;
-}
-
 void Timing_Free(void)
 {
-    free(timingArr);
     free(tmStream);
     free(tmAnchorTick);
     free(tmAnchorOff);
     free(tmAnchorPos);
-    timingArr = NULL;
     tmStream = NULL;
     tmAnchorTick = tmAnchorOff = NULL;
     tmAnchorPos = NULL;
@@ -457,60 +377,57 @@ TickGroup* Timing_Expand(void)
     return a;
 }
 
-// for 64 bytes of the stream, a bit per byte: whether its bit 7 is set (high), and whether it would be a note on as a status (on)
+// for 64 bytes of the stream, a bit per byte: whether it is a status (high), and whether it is one of note ons with (on) and without
+// (on127) a third byte
 #ifdef __SSE2__
 #include <emmintrin.h>
-static inline void byte_masks(const uint8_t* p, uint64_t* high, uint64_t* on)
+static inline void byte_masks(const uint8_t* p, uint64_t* high, uint64_t* on, uint64_t* on127)
 {
-    *high = *on = 0;
+    *high = *on = *on127 = 0;
     for (int i = 0; i < 4; i++)
     {
-        const __m128i x = _mm_loadu_si128((const __m128i*)(p + 16 * i));
-        const __m128i is = _mm_cmpeq_epi8(_mm_and_si128(x, _mm_set1_epi8((char)0xF0)), _mm_set1_epi8((char)0x90));
+        const __m128i x = _mm_loadu_si128((const __m128i*)(p + 16 * i)), kind = _mm_and_si128(x, _mm_set1_epi8((char)0xF0));
         *high |= (uint64_t)(uint32_t)_mm_movemask_epi8(x) << (16 * i);
-        *on |= (uint64_t)(uint32_t)_mm_movemask_epi8(is) << (16 * i);
+        *on |= (uint64_t)(uint32_t)_mm_movemask_epi8(_mm_cmpeq_epi8(kind, _mm_set1_epi8((char)0x90))) << (16 * i);
+        *on127 |= (uint64_t)(uint32_t)_mm_movemask_epi8(_mm_cmpeq_epi8(kind, _mm_set1_epi8((char)0xF0))) << (16 * i);
     }
 }
 #else
-static inline void byte_masks(const uint8_t* p, uint64_t* high, uint64_t* on)
+static inline void byte_masks(const uint8_t* p, uint64_t* high, uint64_t* on, uint64_t* on127)
 {
-    *high = *on = 0;
+    *high = *on = *on127 = 0;
     for (int i = 0; i < 64; i++)
     {
         *high |= (uint64_t)(p[i] >> 7) << i;
         *on |= (uint64_t)((p[i] & 0xF0) == 0x90) << i;
+        *on127 |= (uint64_t)((p[i] & 0xF0) == 0xF0) << i;
     }
 }
 #endif
 
-// the note ons in [p, end), which are whole runs. a run ends with a byte that has bit 7 set and starts with one, its status, and nowhere
-// else are there two of those in a row. so the statuses are found 64 bytes at a time, and the notes are the bytes from
-// the status of a note on to the next status that is something else, without the two header bytes of every run
+// the note ons in [p, end), which are whole runs: 64 bytes at a time, the bytes from the status of a note on to the next status that is
+// something else, without the statuses and the third bytes
 static int64_t count_note_ons(const uint8_t* p, const uint8_t* end)
 {
     int64_t notes = 0;
-    uint64_t afterHigh = 1, inside = 0; // of the byte before: it had bit 7 set, it was in a run of note ons
+    uint64_t inside = 0; // the byte before was in a run of note ons
     for (; p < end; p += 64)
     {
         uint8_t tail[64];
         const uint8_t* from = p;
-        uint64_t valid = ~(uint64_t)0;
         if (end - p < 64)
         {
-            memset(tail, 0, sizeof(tail));
+            memset(tail, 0x80, sizeof(tail));
             memcpy(tail, p, (size_t)(end - p));
             from = tail;
-            valid = ((uint64_t)1 << (end - p)) - 1;
         }
-        uint64_t high, on;
-        byte_masks(from, &high, &on);
-        const uint64_t status = high & (high << 1 | afterHigh);
-        const uint64_t starts = status & on;
-        const uint64_t open = ~(status & ~on);          // where a run of note ons may go on
+        uint64_t high, on, on127;
+        byte_masks(from, &high, &on, &on127);
+        const uint64_t starts = on | on127;
+        const uint64_t open = ~high | starts;            // where a run of note ons may go on
         const uint64_t seeds = starts | (inside & open); // the bytes it goes on from. the carry of the addition takes it up to the next gap
         const uint64_t in = open & (((seeds + open) ^ open) | seeds);
-        notes += __builtin_popcountll(in & valid) - 2 * __builtin_popcountll(starts);
-        afterHigh = high >> 63;
+        notes += __builtin_popcountll(in & ~high) - __builtin_popcountll(on);
         inside = in >> 63;
     }
     return notes;
