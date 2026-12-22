@@ -292,7 +292,8 @@ static void notes_compact(int viewStart)
             chunks[n].dirty = 1;
         }
 #ifdef DONT_OVERLAP_REMOVE
-        for (uint32_t k = 0; k < CHUNK_NOTES; k++) // an older note that still sounds has been moved already
+        const uint32_t used = MIN(noteN - (i << CHUNK_SHIFT), CHUNK_NOTES); // the last one is not full, what is after its notes is garbage
+        for (uint32_t k = 0; k < used; k++) // an older note that still sounds has been moved already
             noteBelow[(n << CHUNK_SHIFT) + k] = note_moved(moved, noteBelow[(i << CHUNK_SHIFT) + k]);
 #endif
         n++;

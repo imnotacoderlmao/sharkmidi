@@ -1,0 +1,208 @@
+// input.h - what the synth reads its notes and events from: a slice for every block it renders, and a ring of controller events.
+// something has to fill them, one of
+//   feed.h   the midi that is loaded. looks ahead, so nearly all notes have an end when they start
+//   live.h   what is sent in at this moment (the KDMAPI library). nothing is known in advance, all notes are open
+// both have feedStart, feedRequest, feedTake and feedGive, which is what the audio thread calls
+#ifndef SHARKSYNTH_INPUT_H
+#define SHARKSYNTH_INPUT_H
+#include <math.h>
+#include <stdatomic.h>
+#include <stdint.h>
+#include <stdio.h>
+#include <stdlib.h>
+#include <string.h>
+
+#define FEED_EVENTS (1u << 21)      // room for controller events, a power of two (12 bytes each, only touched when used)
+
+#define NOTE_DURATION_MAX 0x1FFFFu
+#define NOTE_OPEN_SEC 1e9f
+
+// meta = duration (17 bits, milliseconds, NOTE_DURATION_MAX: open) | velocity (7 bits) << 17 | channel (4 bits) << 24
+typedef struct { float startSec; uint32_t meta; } Note;
+
+static inline int noteVelocity(const Note* note) { return (int)((note->meta >> 17) & 127u); }
+static inline int noteChannel(const Note* note) { return (int)((note->meta >> 24) & 15u); }
+static inline float noteEndSec(const Note* note)
+{
+    const uint32_t ms = note->meta & NOTE_DURATION_MAX;
+    return ms == NOTE_DURATION_MAX ? NOTE_OPEN_SEC : note->startSec + (float)ms * 0.001f;
+}
+
+// when a note ends. open ones are counted by channel and key: the n-th one to start is the n-th one to end
+typedef struct { float sec; uint32_t order; } NoteEnd;
+
+// open notes of a channel and key end in this block, the oldest ones: at sec, and after that `left` of all that have started, also in this block, are held
+typedef struct { float sec; uint16_t key, channel; uint32_t left; } LateOff;
+
+// the notes of a key in the current block
+typedef struct
+{
+    const Note* notes;
+    uint32_t len;
+    const LateOff* late;
+    uint32_t numLate;
+} KeyTrack;
+
+typedef struct { char unused; } NoteCursor;
+static inline const Note* noteCursorAt(NoteCursor* cursor, const KeyTrack* key, uint32_t index) { (void)cursor; return &key->notes[index]; }
+
+// index of the first note starting at or after sec
+static inline uint32_t findKeyStartIndex(NoteCursor* cursor, const KeyTrack* key, float sec)
+{
+    (void)cursor;
+    uint32_t lo = 0, hi = key->len;
+    while (lo < hi)
+    {
+        const uint32_t mid = lo + (hi - lo) / 2;
+        if (key->notes[mid].startSec < sec) lo = mid + 1; else hi = mid;
+    }
+    return lo;
+}
+
+enum MidiEventType
+{
+    MIDI_EV_CC        = 1,
+    MIDI_EV_PROGRAM   = 2,
+    MIDI_EV_PITCH     = 3,
+    MIDI_EV_SYS_RESET = 4,
+    MIDI_EV_PRESSURE  = 5
+};
+
+typedef struct
+{
+    struct { float sec; } time;
+    uint16_t value;
+    uint8_t type, channel, cc;
+} MidiEvent;
+
+typedef struct { uint64_t index; } EventReader;
+
+typedef struct { int64_t tick; double sec, secPerTick; } TempoSegment;
+
+typedef struct
+{
+    KeyTrack keys[128];
+    int numEvents;              // always 1, there may be some
+    TempoSegment* segments;
+    int numSegments;
+    const uint32_t* held;       // live input: how many notes are held, by channel << 7 | key. NULL when ends and events are known ahead
+} Song;
+
+typedef struct { float sec; uint16_t ck; } FeedLate;      // ck: channel << 7 | key
+
+typedef struct FeedSlice
+{
+    struct FeedSlice* next;
+    unsigned gen;               // of the request it is for
+    double pos;                 // when the block starts
+    uint64_t evStart;           // the first controller event of the request
+    Note* notes;
+    uint32_t numNotes, capNotes;
+    uint32_t first[129];        // notes[first[key]] .. notes[first[key + 1]]
+    LateOff* late;
+    uint32_t lateFirst[129];
+} FeedSlice;
+
+static Song feedSong = { .numEvents = 1 };
+
+static struct
+{
+    SDL_mutex* lock;
+    FeedSlice* spare;           // under the lock
+    int numSpare;
+    MidiEvent* events;
+    uint64_t evStart;           // the first one of the request
+    _Atomic uint64_t evWritten, evConsumed;
+    _Atomic double known;       // all controller events before this moment are there
+} input;
+
+#define feed_need(p) feed_check((p) != NULL)
+static void feed_check(int ok)
+{
+    if (ok) return;
+    fprintf(stderr, "out of memory for the notes of the synth\n");
+    exit(1);
+}
+
+static void feed_event(float sec, int type, int channel, int cc, int value)
+{
+    const uint64_t w = atomic_load_explicit(&input.evWritten, memory_order_relaxed);
+    uint64_t r = atomic_load_explicit(&input.evConsumed, memory_order_acquire);
+    if (r < input.evStart) r = input.evStart;
+    if (w - r >= FEED_EVENTS) return; // more than two million in a block, the ahead pass waits otherwise
+    input.events[w & (FEED_EVENTS - 1)] = (MidiEvent){ { sec }, (uint16_t)value, (uint8_t)type, (uint8_t)channel, (uint8_t)cc };
+    atomic_store_explicit(&input.evWritten, w + 1, memory_order_release);
+}
+
+static int eventReaderNextMidi(EventReader* reader, const TempoSegment* segments, int numSegments, MidiEvent* out)
+{
+    (void)segments;
+    (void)numSegments;
+    const uint64_t oldest = atomic_load_explicit(&input.evConsumed, memory_order_relaxed);
+    if (reader->index < oldest) reader->index = oldest;
+    if (reader->index >= atomic_load_explicit(&input.evWritten, memory_order_acquire)) return 0;
+    *out = input.events[reader->index++ & (FEED_EVENTS - 1)];
+    return 1;
+}
+
+// the reader from which on events are at or after sec
+static EventReader eventReaderSeekBefore(const Song* song, float sec)
+{
+    (void)song;
+    uint64_t lo = atomic_load_explicit(&input.evConsumed, memory_order_relaxed), hi = atomic_load_explicit(&input.evWritten, memory_order_acquire);
+    while (lo < hi)
+    {
+        const uint64_t mid = lo + (hi - lo) / 2;
+        if (input.events[mid & (FEED_EVENTS - 1)].time.sec < sec) lo = mid + 1; else hi = mid;
+    }
+    return (EventReader){ lo };
+}
+
+// GM, GS or XG on
+static int sysex_is_reset(const uint8_t* m, int32_t n)
+{
+    if (n > 0 && m[0] == 0xF0) { m++; n--; }
+    if (n >= 5 && m[0] == 0x7E && m[1] == 0x7F && m[2] == 0x09 && (m[3] == 0x01 || m[3] == 0x03)) return 1;
+    if (n >= 9 && m[0] == 0x41 && m[2] == 0x42 && m[3] == 0x12 && m[4] == 0x40 && m[5] == 0x00 && m[6] == 0x7F && m[7] == 0x00) return 1;
+    return n >= 8 && m[0] == 0x43 && m[2] == 0x4C && m[3] == 0x00 && m[4] == 0x00 && m[5] == 0x7E && m[6] == 0x00;
+}
+
+static inline float feed_slice_limit(double pos) { return (float)(pos + (double)(BLOCK - 1) / RATE); } // blockEventLimit, see advanceSongBlock
+
+static FeedSlice* feed_slice_new(uint32_t numNotes)
+{
+    SDL_LockMutex(input.lock);
+    FeedSlice* s = input.spare;
+    if (s) { input.spare = s->next; input.numSpare--; }
+    SDL_UnlockMutex(input.lock);
+    if (!s) { s = calloc(1, sizeof(*s)); feed_need(s); }
+    if (s->capNotes < numNotes || s->capNotes / 8 > numNotes + 4096) // too small, or a waste
+    {
+        free(s->notes);
+        s->capNotes = numNotes + numNotes / 4 + 256;
+        s->notes = malloc(s->capNotes * sizeof(Note));
+        feed_need(s->notes);
+    }
+    s->numNotes = numNotes;
+    s->next = NULL;
+    return s;
+}
+
+// with the lock held
+static void feed_slice_free(FeedSlice* s)
+{
+    if (!s) return;
+    free(s->late);
+    s->late = NULL;
+    s->next = input.spare;
+    input.spare = s;
+    input.numSpare++;
+}
+
+static int input_start(void)
+{
+    if (!input.lock) input.lock = SDL_CreateMutex();
+    if (!input.events) input.events = malloc(FEED_EVENTS * sizeof(*input.events));
+    return input.lock && input.events;
+}
+#endif

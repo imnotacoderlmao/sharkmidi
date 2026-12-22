@@ -12,6 +12,7 @@
 
 int issynthinitiated = 0, singlethread = 1, voicefetching = 0;
 static pthread_t audio_thread;
+static atomic_int audio_quit;
 
 // the events go from the playback thread to the audio thread as packets in a byte ring: a 4 byte length, then that many
 // bytes of runs (see midistorage.h). a packet is whole runs, so the audio thread can decode it on its own. positions
@@ -148,7 +149,7 @@ static void* audiothread(void* args)
     puts("audio thread intialized\n");
     os_timer_init(); // timer slack on Linux is per thread, and the Windows timer handle is per source file
     RingReader reader = {0};
-    while (!stopping)
+    while (!stopping && !atomic_load_explicit(&audio_quit, memory_order_relaxed))
     {
         if (send_packet(&reader))
             continue;
@@ -187,6 +188,7 @@ int audiothread_entry(void)
     atomic_store(&ring_w, 0);
     atomic_store(&ring_r, 0);
     atomic_store(&ring_flush, 0);
+    atomic_store(&audio_quit, 0);
     flushed = seen_r = 0;
     return pthread_create(&audio_thread, NULL, audiothread, NULL) == 0;
 }
@@ -194,6 +196,7 @@ int audiothread_entry(void)
 // must run before AllNotesOFF, otherwise the audio thread can still push events after it
 void audiothread_join(void)
 {
+    atomic_store(&audio_quit, 1);
     pthread_join(audio_thread, NULL);
 }
 
@@ -230,6 +233,7 @@ void Sound_Close(void)
 
 void AllNotesOFF(void)
 {
+    if (!issynthinitiated) return; // the builtin synth plays, there may be no KDMAPI at all
     for (int channel = 0; channel < 16; channel++)
         KDMAPI_SendDirectData((uint32_t)(0xB0 | channel) | (0x7B << 8));
 }

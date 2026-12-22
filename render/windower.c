@@ -6,6 +6,7 @@
 #include "../misc/util.h"
 #include "../parse/parser.h"
 #include "../synth/sound.h"
+#include "../synth/builtin.h"
 #include "../third_party/conmidi_digit_formatter.h"
 #include "text_renderer.h"
 #include <GLFW/glfw3.h>
@@ -21,17 +22,22 @@ typedef struct
     const char** filedirs;
 } playlist_t;
 
+static volatile int quitting = 0; // the window is gone, a playlist or drop that is still going on must not touch anything anymore
+
 static void run_playlist(playlist_t* playlist)
 {
     int playlist_cnt = playlist->count;
     const char** files = playlist->filedirs;
     for (int i = 0; i < playlist_cnt; i++)
     {
+        if (quitting) return;
         if (LoadMIDI(files[i]))
         {
+            if (quitting) return;
             Renderer_InitForMIDI();
             printf("\n%d/%d files played, %s is up next\n", i + 1, playlist_cnt, files[i]);
             StartPlayback(singlethread);
+            if (quitting) return; // Window_Shutdown unloads it
             Renderer_ResetForUnload();
             UnloadMIDI();
         }
@@ -44,26 +50,49 @@ static void run_playlist(playlist_t* playlist)
 
 static void run_load(char* filepath)
 {
-    if (LoadMIDI(filepath))
+    if (!quitting && LoadMIDI(filepath) && !quitting)
         Renderer_InitForMIDI();
     free(filepath);
 }
 
-THREAD_FN(playback_thread_entry) { StartPlayback((int)(intptr_t)arg); THREAD_DONE; }
-THREAD_FN(playlist_thread_entry) { run_playlist((playlist_t*)arg); THREAD_DONE; }
-THREAD_FN(loading_thread_entry)  { run_load((char*)arg); THREAD_DONE; }
-
-static void spawn_playback_thread(int singlethread) { spawn_thread(playback_thread_entry, (void*)(intptr_t)singlethread); }
-static void spawn_playlist_thread(playlist_t* playlist) { spawn_thread(playlist_thread_entry, playlist); }
-static void spawn_loading_thread(const char* filepath) { spawn_thread(loading_thread_entry, strdup(filepath)); }
-
-static GLFWwindow* win;
-
 static void ensure_synth(void)
 {
-    if (!issynthinitiated)
+    if (!issynthinitiated && !Synth_Active())
         Sound_Init(singlethread);
 }
+
+// what was dropped: the soundfonts first, together and in the order they came, then the midis
+typedef struct { playlist_t fonts, midis; } drop_t;
+
+static void run_drop(drop_t* drop)
+{
+    if (drop->fonts.count)
+        Synth_LoadFonts((char* const*)drop->fonts.filedirs, drop->fonts.count);
+    for (int i = 0; i < drop->fonts.count; i++)
+        free((void*)drop->fonts.filedirs[i]);
+    free(drop->fonts.filedirs);
+    if (drop->midis.count > 1)
+    {
+        ensure_synth();
+        playlist_t* playlist = malloc(sizeof(playlist_t));
+        *playlist = drop->midis;
+        run_playlist(playlist);
+    }
+    else
+    {
+        if (drop->midis.count)
+            run_load((char*)drop->midis.filedirs[0]);
+        free(drop->midis.filedirs);
+    }
+    free(drop);
+}
+
+THREAD_FN(playback_thread_entry) { StartPlayback((int)(intptr_t)arg); THREAD_DONE; }
+THREAD_FN(drop_thread_entry) { run_drop((drop_t*)arg); THREAD_DONE; }
+
+static void spawn_playback_thread(int singlethread) { spawn_thread(playback_thread_entry, (void*)(intptr_t)singlethread); }
+
+static GLFWwindow* win;
 
 static void glfw_error_callback(int code, const char* desc)
 {
@@ -140,7 +169,16 @@ static void key_callback(GLFWwindow* w, int key, int scancode, int action, int m
             printf("singlethread is now %s.\n", singlethread ? "TRUE" : "FALSE");
         }
         if (key == GLFW_KEY_Q)
-            Sound_Init(singlethread);   
+        {
+            if (Synth_Active()) Synth_Reset();
+            else Sound_Init(singlethread);
+        }
+        if (key == GLFW_KEY_F && Synth_Active())
+        {
+            if (!stopping && !issynthinitiated) Sound_Init(singlethread); // it goes on with that one
+            Synth_UnloadFonts();
+            puts("\nsoundfonts unloaded, KDMAPI plays again");
+        }
         if (key == GLFW_KEY_P)
             enablepitchbendvisualizations = !enablepitchbendvisualizations;
         if (key == GLFW_KEY_M)
@@ -152,6 +190,9 @@ static void key_callback(GLFWwindow* w, int key, int scancode, int action, int m
     }
     if (action != GLFW_RELEASE)
     {
+        if (Synth_Active() && (key == GLFW_KEY_LEFT_BRACKET || key == GLFW_KEY_RIGHT_BRACKET))
+            printf("\nup to %d voices per key\n", Synth_SetLayers(key == GLFW_KEY_RIGHT_BRACKET? Synth_Layers() * 2 : Synth_Layers() / 2));
+
         if (key == GLFW_KEY_RIGHT)
             clock_skip(tickscale);
 
@@ -192,20 +233,15 @@ static void key_callback(GLFWwindow* w, int key, int scancode, int action, int m
 
 static void drop_callback(GLFWwindow* w, int count, const char** paths)
 {
-    if (count == 1)
+    drop_t* drop = calloc(1, sizeof(drop_t));
+    drop->fonts.filedirs = malloc(sizeof(char*) * count);
+    drop->midis.filedirs = malloc(sizeof(char*) * count);
+    for (int i = 0; i < count; i++)
     {
-        spawn_loading_thread(paths[0]);
+        playlist_t* list = Synth_IsFont(paths[i])? &drop->fonts : &drop->midis; // what is no soundfont is taken for a midi
+        list->filedirs[list->count++] = strdup(paths[i]);
     }
-    else
-    {
-        ensure_synth();
-        playlist_t* heap_playlistptr = malloc(sizeof(playlist_t));
-        heap_playlistptr->count = count;
-        heap_playlistptr->filedirs = malloc(sizeof(char*) * count);
-        for (int i = 0; i < count; i++) 
-            heap_playlistptr->filedirs[i] = strdup(paths[i]); 
-        spawn_playlist_thread(heap_playlistptr);
-    }
+    spawn_thread(drop_thread_entry, drop);
 }
 
 static void fb_resize_callback(GLFWwindow* w, int width, int height)
@@ -285,7 +321,7 @@ void Window_Run(const char* filepath)
     if (filepath != NULL && LoadMIDI(filepath))
     {
         Renderer_InitForMIDI();
-        Sound_Init(singlethread);
+        ensure_synth();
         spawn_playback_thread(singlethread);
     }
 
@@ -339,6 +375,8 @@ void Window_Run(const char* filepath)
 
 void Window_Shutdown(void)
 {
+    quitting = 1;
+    Playback_StopAndWait();
     Sound_Close();
     UnloadMIDI();
     Text_Dispose();

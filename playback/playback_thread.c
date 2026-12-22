@@ -3,6 +3,7 @@
 #include "../misc/util.h"
 #include "timer.h"
 #include "../synth/sound.h"
+#include "../synth/builtin.h"
 #include "../third_party/conmidi_digit_formatter.h"
 #include <stdatomic.h>
 #include <stdio.h>
@@ -212,7 +213,9 @@ void update_playback_stats(double sdt)
     printf("tick: %s / %s | notes: %s / %s (%s/s) | bpm: %.2lf | midi thread: %10s fps",
         AddCommas(current_clock), AddCommas(maxTick), AddCommas(playednotes), AddCommas(totalnotes),
         AddCommas(notespersec), bpm, AddCommas(1 / delta));
-    if (voicefetching)
+    if (Synth_Active())
+        printf(" | %s voices, %d%% load", AddCommas(Synth_Voices()), Synth_Load());
+    else if (voicefetching)
         printf(" | %s voices", AddCommas(KDMAPI_GetVoiceCount()));
     fputs("    \r", stdout);
 }
@@ -234,6 +237,7 @@ THREAD_FN(stats_thread_entry)
 
 void SubmitSysEx(SysExEvent sysex)
 {
+    if (!issynthinitiated) return;
     #if defined(_WIN32) || defined(_WIN64)
         MIDIHDR header = 
         {
@@ -270,23 +274,23 @@ void Playback_StopAndWait(void)
 // about as much as is sent at once. straight to the synth nothing is won by a big piece, and the screen gets to know after each
 #define SEND_BYTES (RINGBUFFER_SIZE / 8)
 #define SEND_BYTES_DIRECT 1024
-void StartPlayback(int singlethread)
+
+// the tick to start at: a long silence after the first group is skipped
+static double first_tick(void)
 {
-    if (!midiloaded)
-    {
-        puts("no midi loaded!!!!!!!");
-        return;
-    }
-    if (!issynthinitiated) { puts("no synth initiated!!!!!!!"); return; }
-    if (atomic_exchange(&playback_running, 1))
-        return;
-    stopping = 0, playednotes = 0, playednotes2 = 0;
+    if (activetickcount <= 0) return 0.0;
+    TimingCursor second;
+    Timing_Seek(&second, 1);
+    return second.tick > (tickscale * 5) && second.tick != INT64_MAX ? (double)(second.tick - ppq) : 0.0;
+}
+
+// sends the events to KDMAPI when they are due, from tick `from` on (-1: the start) until it is told to stop or the builtin synth takes over
+static void play_kdmapi(int singlethread, int64_t from)
+{
+    const int keep = from >= 0 && paused;
     EvReader reader = {0};
 #ifdef ZSTD_EVENTS
     reader.winBlocks = 2; // a refill is a stall of the thread that keeps time, so it reads little at a time
-#endif
-#ifdef DEDICATED_STATS_THREAD
-    spawn_thread(stats_thread_entry, NULL);
 #endif
     TimingCursor timing; // the group that is due next
     Timing_Seek(&timing, 0);
@@ -295,20 +299,23 @@ void StartPlayback(int singlethread)
     SysExEvent* sysex = sysexArr;
     int64_t played = 0;
     clock_start();
-    os_timer_init();
+    paused = keep;
     if (getenv("SHARKMIDI_SPIN_US"))
         spin_margin = atof(getenv("SHARKMIDI_SPIN_US")) * 1e-6;
     if (!singlethread && !audiothread_entry())
         singlethread = 1;
-    TimingCursor second = timing; // the group after the first
-    if (activetickcount > 0) Timing_Next(&second);
-    if (activetickcount > 0 && second.tick > (tickscale * 5))
+    tick = from < 0 ? first_tick() : (double)from;
+    resync_tempo_cursor();
+    if (from > 0)
     {
-        tick = second.tick - ppq;
-        resync_tempo_cursor();
+        current_clock = from;
+        Timing_Seek(&timing, Timing_FindTick(from));
+        timing_idx = timing.idx;
+        played = timing.off;
+        while (sysex->tick < from) sysex++;
     }
     const int64_t piece = singlethread ? SEND_BYTES_DIRECT : SEND_BYTES;
-    while(!stopping)
+    while(!stopping && !Synth_Active())
     {
         int64_t clock = (int64_t)clock_getTick();
         if (clock < current_clock)
@@ -362,13 +369,99 @@ void StartPlayback(int singlethread)
     }
     if (!singlethread)
         audiothread_join();
-    clock_start();
     AllNotesOFF();
+    ev_reader_free(&reader);
+}
+
+// the builtin synth reads the events by itself and says where it is, the clock goes by that
+static void play_builtin(int64_t from)
+{
+    const int keep = from >= 0 && paused;
+    TimingCursor timing;
+    g_tempo_cursor = tempoArr;
+    clock_start();
+    paused = keep;
+    Synth_OpenMidi();
+    tick = from < 0 ? first_tick() : (double)from;
+    if (from < 0 && Notes_Before(1) > 0) tick = 0.0; // it does not play what is before the start
+    double start = tick;
+    unsigned play = Synth_Play((int64_t)start);
+    Synth_Pause(keep);
+    int waspaused = keep, sought = 1;
+    while (!stopping && Synth_Active())
+    {
+        const int64_t skip = atomic_exchange(&pending_skip, 0);
+        if (skip)
+        {
+            start = tick = MIN(MAX(0.0, tick + (double)skip), (double)maxTick);
+            play = Synth_Play((int64_t)start);
+            sought = 1;
+        }
+        if (paused != waspaused)
+            Synth_Pause(waspaused = paused);
+        now = get_time();
+        delta = now - last;
+        double heard;
+        const int state = Synth_Position(play, &heard);
+        if (state && heard > start) tick = heard; // until something is heard it stands where it starts
+        resync_tempo_cursor();
+        line_put(state == 2 ? tickscale : 0.0, (double)g_tempo_cursor->tick);
+        __atomic_store(&last, &now, __ATOMIC_RELEASE);
+        const int64_t clock = (int64_t)tick;
+        if (sought)
+            Timing_Seek(&timing, Timing_FindTick(clock));
+        sought = 0;
+        while (timing.tick <= clock)
+        {
+            const int64_t block = (timing.idx >> TIMING_BLOCK_SHIFT) + 1;
+            if (block < tmBlocks && tmAnchorTick[block] <= clock)
+                Timing_Seek(&timing, block << TIMING_BLOCK_SHIFT);
+            else
+                Timing_Next(&timing);
+        }
+        timing_idx = timing.idx;
+        current_clock = clock;
+#ifndef NOT_HEADLESS
+        const double sdt = now - laststatsupdate;
+        if (sdt >= onesixtyh)
+            update_playback_stats(sdt);
+        if (clock > maxTick)
+            stopping = 1;
+#endif
+        os_sleep_ms(1);
+    }
+    Synth_Stop();
+}
+
+void StartPlayback(int singlethread)
+{
+    if (!midiloaded)
+    {
+        puts("no midi loaded!!!!!!!");
+        return;
+    }
+    if (!issynthinitiated && !Synth_Active()) { puts("no synth initiated!!!!!!!"); return; }
+    if (atomic_exchange(&playback_running, 1))
+        return;
+    stopping = 0, playednotes = 0, playednotes2 = 0;
+#ifdef DEDICATED_STATS_THREAD
+    spawn_thread(stats_thread_entry, NULL);
+#endif
+    os_timer_init();
+    int64_t from = -1;
+    while (!stopping) // soundfonts can be loaded and unloaded in the middle of it, then the other synth goes on
+    {
+        if (Synth_Active()) play_builtin(from);
+        else if (issynthinitiated) play_kdmapi(singlethread, from);
+        else break;
+        from = current_clock;
+    }
+    stopping = 1;
+    clock_start();
     uint8_t rolandreset[] = {0xF0, 0x41, 0x10, 0x42, 0x12, 0x40, 0x00, 0x7F, 0x00, 0x41, 0xF7};
     SubmitSysEx((SysExEvent){0, 11, rolandreset});    
     notespersec = 0, playednotes = 0, playednotes2 = 0;
     puts("\nPlayback finished...");
-    ev_reader_free(&reader);
     rolling_avg_clear(&mnps_avg);
     atomic_store(&playback_running, 0);
 }

@@ -10,14 +10,41 @@ the despair branch yeah, this is where i let claude do their own thing a lot mor
 
 midi files i think
 
-and a synth that supports [KDMAPI](https://github.com/KeppySoftware/OmniMIDI/blob/master/DeveloperContent/KDMAPI.md)
+and a synth that supports [KDMAPI](https://github.com/KeppySoftware/OmniMIDI/blob/master/DeveloperContent/KDMAPI.md), or a soundfont (.sf2 or .sfz) for the builtin synth
+
+## Soundfonts
+
+drop .sf2 / .sfz files into the window like midis, or add them after the other arguments. while there are any the builtin synth plays instead of KDMAPI. with several of them the first one that has an instrument plays it, a new drop replaces the old ones, `f` unloads them. `make builtin_synth=false` leaves the synth out
+
+## sharksynth
+
+the builtin synth can also be used by other players: `make sharksynth` makes it a library with the functions of KDMAPI, `build/sharksynth/libOmniMIDI.so` (`OmniMIDI.dll` with MinGW). it has that name because players look for it. put it where they do: next to the player on windows, on linux for example with `LD_LIBRARY_PATH=(folder of the library) player`
+
+the first start makes `~/.config/sharksynth/sharksynth.conf` (`%APPDATA%\sharksynth\sharksynth.conf` on windows). there is no sound until a soundfont is in there. `SHARKSYNTH_CONF` in the environment can name another file. what can be set:
+
+```
+# the first font with an instrument plays it
+font = ~/soundfonts/piano.sfz
+font = ~/soundfonts/gm.sf2
+# notes that can sound at once per key, 1 to 1024
+layers = 32
+# milliseconds of sound made in advance. more if it stutters
+buffer = 21
+# 1 is as loud as sharkmidi
+volume = 1
+# reverb and chorus
+effects = 1
+```
 
 ## Build Info
 
 Install a C compiler and [make](https://www.gnu.org/software/make/) if youre on linux. otherwise, a MinGW wrapper since im too lazy to maintain two completely different codebases ([w64devkit](https://github.com/skeeto/w64devkit) should be good for it) then run 'make' on the root dir.
 there is several arguments like multiprocessing for faster parsing and cpu specific compilation if you want 2 less clock cycles per function.
 
-if you are on windows, path to a GLFW installation folder is required for the visualizer to get headers
+two libraries are not in this repo. `make` uses them from where the compiler finds them, or from the folder you point it to:
+
+- [GLFW](https://www.glfw.org/download) for the visualizer. arch: `glfw`, debian/ubuntu: `libglfw3-dev`, or `make GLFW_DIR=(folder with include in it)`. on windows that is the extracted download. `headless=true` builds without it
+- [miniaudio](https://github.com/mackron/miniaudio) 0.11.18 or newer for the builtin synth. arch: `miniaudio`, debian/ubuntu: `libminiaudio-dev`, or download only its `miniaudio.h` and `make MINIAUDIO_DIR=(folder it is in)`. `builtin_synth=false` builds without it
 
 ## Quirks
 
@@ -28,6 +55,8 @@ you *might* need to change some things in the source code or makefile if on wind
 ## Credits
 
 original SharpMIDI: EmK530
+
+builtin synth: dependencies: [TinySoundFont](https://github.com/schellingb/TinySoundFont) by Bernhard Schelling. sound output and wav/flac reading: [miniaudio](https://github.com/mackron/miniaudio) by David Reid
 
 maybe chatgpt and claude cause my brain still dosent work sometimes :sob:
 
