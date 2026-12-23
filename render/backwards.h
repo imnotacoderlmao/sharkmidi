@@ -352,10 +352,17 @@ static void back_columns(Decoder* d, int row, int n, int after, int fresh)
     }
 }
 
+typedef struct { int row, n, after, fresh; } BackWork;
+static void back_part(void* ctx, int i, int parts)
+{
+    const BackWork* w = ctx;
+    const int row = w->row, from = (int)((int64_t)w->n * i / parts), to = (int)((int64_t)w->n * (i + 1) / parts);
+    back_columns(i ? gridHelp[i] : &grid, GRID_AT(from), to - from, i == 0 && w->after, i > 0 || w->fresh);
+}
+
 static void grid_backwards(int row, int n, int after, int fresh)
 {
-#ifdef _OPENMP
-    const int parts = n < 256 || gkBlocks > 4096 ? 1 : MIN(omp_get_max_threads(), GRID_THREADS);
+    const int parts = n < 256 || gkBlocks > 4096 ? 1 : MIN(parallel_max(), GRID_THREADS);
     if (parts > 1) // a new view
     {
         if (trackAmount > gkTracks) gk_tracks((uint32_t)trackAmount - 1); // not while the threads run
@@ -364,15 +371,9 @@ static void grid_backwards(int row, int n, int after, int fresh)
             if (!gridHelp[i]) gridHelp[i] = (Decoder*)calloc(1, sizeof(Decoder));
             if (!gridHelp[i]) grid_oom();
         }
-        #pragma omp parallel for schedule(static, 1) num_threads(parts)
-        for (int i = 0; i < parts; i++)
-        {
-            const int from = (int)((int64_t)n * i / parts), to = (int)((int64_t)n * (i + 1) / parts);
-            back_columns(i ? gridHelp[i] : &grid, GRID_AT(from), to - from, i == 0 && after, i > 0 || fresh);
-        }
+        parallel_run(parts, back_part, &(BackWork){row, n, after, fresh});
         return;
     }
-#endif
     back_columns(&grid, row, n, after, fresh);
 }
 #endif

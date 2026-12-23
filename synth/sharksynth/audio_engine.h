@@ -10,7 +10,7 @@
  *     note ingestion and voice rendering across worker threads.
  *   - High-NPS safety uses absolute-sample-clock bucket coalescing with bounded scanning.
  *   - Merged/kicked notes drive a per-key transient exciter and mid/side Haas decorrelator.
- *   - Output passes through a four band compressor (compressor.h) and a 1.3 ms lookahead peak limiter (limiter.h).
+ *   - Output passes through subsonic.h, spikes.h (if switched on), a four band compressor (compressor.h) and a 1.3 ms lookahead peak limiter (limiter.h).
  */
 #ifndef SHARKSYNTH_AUDIO_H
 #define SHARKSYNTH_AUDIO_H

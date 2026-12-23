@@ -24,6 +24,17 @@ typedef struct
 
 static volatile int quitting = 0; // the window is gone, a playlist or drop that is still going on must not touch anything anymore
 
+// one file at a time: another one can be dropped while the last one is still loading
+static int load_midi(const char* file)
+{
+    static pthread_mutex_t lock = PTHREAD_MUTEX_INITIALIZER;
+    pthread_mutex_lock(&lock);
+    const int ok = !quitting && LoadMIDI(file) && !quitting;
+    if (ok) Renderer_InitForMIDI();
+    pthread_mutex_unlock(&lock);
+    return ok;
+}
+
 static void run_playlist(playlist_t* playlist)
 {
     int playlist_cnt = playlist->count;
@@ -31,10 +42,8 @@ static void run_playlist(playlist_t* playlist)
     for (int i = 0; i < playlist_cnt; i++)
     {
         if (quitting) return;
-        if (LoadMIDI(files[i]))
+        if (load_midi(files[i]))
         {
-            if (quitting) return;
-            Renderer_InitForMIDI();
             printf("\n%d/%d files played, %s is up next\n", i + 1, playlist_cnt, files[i]);
             StartPlayback(singlethread);
             if (quitting) return; // Window_Shutdown unloads it
@@ -50,8 +59,7 @@ static void run_playlist(playlist_t* playlist)
 
 static void run_load(char* filepath)
 {
-    if (!quitting && LoadMIDI(filepath) && !quitting)
-        Renderer_InitForMIDI();
+    load_midi(filepath);
     free(filepath);
 }
 
@@ -87,6 +95,15 @@ static void run_drop(drop_t* drop)
     free(drop);
 }
 
+// the file from the command line, which starts right away
+static void run_first(const char* filepath)
+{
+    if (!load_midi(filepath)) return;
+    ensure_synth();
+    if (!quitting) StartPlayback(singlethread);
+}
+
+THREAD_FN(first_thread_entry) { run_first((const char*)arg); THREAD_DONE; }
 THREAD_FN(playback_thread_entry) { StartPlayback((int)(intptr_t)arg); THREAD_DONE; }
 THREAD_FN(drop_thread_entry) { run_drop((drop_t*)arg); THREAD_DONE; }
 
@@ -319,12 +336,6 @@ void Window_Run(const char* filepath)
     Renderer_Init();
     Text_Init();
     trackcolors = 1;
-    if (filepath != NULL && LoadMIDI(filepath))
-    {
-        Renderer_InitForMIDI();
-        ensure_synth();
-        spawn_playback_thread(singlethread);
-    }
 
     glfwSetDropCallback(win, drop_callback);
     glfwSetFramebufferSizeCallback(win, fb_resize_callback); 
@@ -334,7 +345,8 @@ void Window_Run(const char* filepath)
     RollingAvg fpsavg = {0};
     double smoothed_fps = 0.0;
     last_time = get_time();
-    
+    if (filepath != NULL) spawn_thread(first_thread_entry, (void*)filepath); // the window shows how far it is
+
     while (!glfwWindowShouldClose(win))
     {
         delta_time = get_time() - last_time;
@@ -364,8 +376,11 @@ void Window_Run(const char* filepath)
             Text_Queue(5, 4, 1.75f, 0.0f, 1.0f, 0.0f,
                 "tick: %s | zoom: %d %s | QoS: %s | bpm: %.2f | fps: %s",
                 AddCommas(current_clock), stationarynotes? (int)scrollfactor : WindowTicks, stationarynotes? "bars" : "ticks", AddCommas(NotesDrawnLastFrame), bpm, AddCommas(smoothed_fps));
-            Text_Queue(5, fbHeight - 16, 1.75f, 0.0f, 0.7f, 1.0f,
-                "%s | notes: %s / %s (%s/s)", scrollfilenameifover32characters(filename), AddCommas(playednotes), AddCommas(totalnotes), AddCommas(notespersec));
+            const char* name = __atomic_load_n(&filename, __ATOMIC_ACQUIRE);
+            if (!midiloaded) // what is there instead of a name: a hint, or how far the loading is
+                Text_Queue(5, fbHeight - 16, 1.75f, 0.0f, 0.7f, 1.0f, "%s", name);
+            else Text_Queue(5, fbHeight - 16, 1.75f, 0.0f, 0.7f, 1.0f,
+                "%s | notes: %s / %s (%s/s)", scrollfilenameifover32characters(name), AddCommas(playednotes), AddCommas(totalnotes), AddCommas(notespersec));
             Text_Flush();
         }
         glfwSwapBuffers(win);

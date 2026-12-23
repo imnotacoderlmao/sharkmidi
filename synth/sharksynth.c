@@ -54,7 +54,13 @@ static const char firstSettings[] =
     "#volume = 1\n"
     "\n"
     "# reverb and chorus, 1 or 0\n"
-    "#effects = 1\n";
+    "#effects = 1\n"
+    "\n"
+    "# piles of notes on a key are played as one sound instead of voice by voice, so that none are cut off. 1 or 0\n"
+    "#stamps = 1\n"
+    "\n"
+    "# single frequencies that get far too loud (notes repeated hundreds of times a second) are turned down by themselves, not the whole mix with them. 1 or 0\n"
+    "#adaptive = 0\n";
 
 // makes the folder of a file, and the ones it is in
 static void make_folder(const char* file)
@@ -155,6 +161,8 @@ static void engine_stop(void)
     memset((void*)&audioEngine, 0, sizeof(audioEngine));
     memset((void*)&effects, 0, sizeof(effects));
     memset((void*)&compressor, 0, sizeof(compressor));
+    memset((void*)&spikes, 0, sizeof(spikes));
+    memset((void*)&subsonic, 0, sizeof(subsonic));
     memset(keyBanks, 0, sizeof(keyBanks));
     memset(voiceLanes, 0, sizeof(voiceLanes));
     liveFree();
@@ -165,6 +173,7 @@ static int engine_start(void)
     load_settings();
     audioSettings.maxLayers = settings.layers;
     set_volume();
+    settings_switches(); // before the environment is read
     if (!audioStart()) { SYNTH_LOG("sharksynth: no memory or thread\n"); return 0; }
     atomic_store(&effectsEnabled, settings.effects);
     audioEngine.playTarget = audioEngine.leastTarget = settings_frames();

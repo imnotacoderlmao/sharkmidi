@@ -34,12 +34,16 @@ buffer = 21
 volume = 1
 # reverb and chorus
 effects = 1
+# piles of notes on a key are played as one sound instead of voice by voice, so that none are cut off
+stamps = 1
+# single frequencies that get far too loud (notes repeated hundreds of times a second) are turned down by themselves, not the whole mix with them. 0 when it is not set
+adaptive = 1
 ```
 
 ## Build Info
 
 Install a C compiler and [make](https://www.gnu.org/software/make/) if youre on linux. otherwise, a MinGW wrapper since im too lazy to maintain two completely different codebases ([w64devkit](https://github.com/skeeto/w64devkit) should be good for it) then run 'make' on the root dir.
-there is several arguments like multiprocessing for faster parsing and cpu specific compilation if you want 2 less clock cycles per function.
+there is several arguments like cpu specific compilation if you want 2 less clock cycles per function. loading and zooming use all cores, `multiprocessing=false` builds without that and `SHARKMIDI_THREADS=(number)` in the environment limits it
 
 two libraries are not in this repo. `make` uses them from where the compiler finds them, or from the folder you point it to:
 

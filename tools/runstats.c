@@ -1,6 +1,6 @@
 // runstats: how compressible are the runs of eventArr, and how predictable are their lengths?
 // build (from the despair dir):
-//   gcc -O2 -fopenmp -I. tools/runstats.c parse/parser.c parse/midistorage.c third_party/conmidi_digit_formatter.c -lm -o runstats
+//   gcc -O2 -I. tools/runstats.c parse/parser.c parse/midistorage.c parse/parallel.c third_party/conmidi_digit_formatter.c -lm -lpthread -o runstats
 // run:  ./runstats file.mid [more.mid ...]
 #define _GNU_SOURCE
 #include <stdio.h>

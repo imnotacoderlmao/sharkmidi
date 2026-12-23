@@ -1,4 +1,5 @@
 #include "midistorage.h"
+#include "parallel.h"
 #include <stddef.h>
 #include <stdio.h>
 #include <stdlib.h>
@@ -68,9 +69,6 @@ int64_t TimeSig_MeasureStart(int64_t measure)
 #if !defined(_WIN32) && !defined(_WIN64)
 #include <sys/mman.h>
 #include <unistd.h>
-#endif
-#ifdef _OPENMP
-#include <omp.h>
 #endif
 #ifndef ZSTD_EVENTS_LEVEL
 #define ZSTD_EVENTS_LEVEL 3
@@ -185,30 +183,31 @@ void Events_Work(void)
     free(tmp);
 }
 
+typedef struct { int64_t next; int failed; } EndWork;
+static void compress_rest(void* ctx, int part, int parts)
+{
+    (void)part; (void)parts;
+    EndWork* w = ctx;
+    const size_t bound = ZSTD_compressBound(EV_BLOCK);
+    ZSTD_CCtx* cctx = ZSTD_createCCtx();
+    uint8_t* tmp = (uint8_t*)malloc(bound);
+    for (int64_t i; (i = parallel_next(&w->next, 4)) < nblk;)
+        for (const int64_t end = i + 4 < nblk ? i + 4 : nblk; i < end; i++)
+            if (cblk[i] == NULL && !compress_block(cctx, tmp, bound, i))
+                __atomic_store_n(&w->failed, 1, __ATOMIC_RELAXED);
+    ZSTD_freeCCtx(cctx);
+    free(tmp);
+}
+
 int Events_End(void)
 {
     if (cblk == NULL) return 0;
     struct timespec t0, t1;
     clock_gettime(CLOCK_MONOTONIC, &t0);
-    size_t bound = ZSTD_compressBound(EV_BLOCK);
-    int failed = 0;
-    #ifdef _OPENMP
-        #pragma omp parallel
-    #endif
-    {
-        ZSTD_CCtx* cctx = ZSTD_createCCtx();
-        uint8_t* tmp = (uint8_t*)malloc(bound);
-        #ifdef _OPENMP
-            #pragma omp for schedule(dynamic, 4)
-        #endif
-        for (int64_t i = 0; i < nblk; i++)
-            if (cblk[i] == NULL && !compress_block(cctx, tmp, bound, i))
-                failed = 1;
-        ZSTD_freeCCtx(cctx);
-        free(tmp);
-    }
+    EndWork work = {0};
+    parallel_run(parallel_max(), compress_rest, &work);
     clock_gettime(CLOCK_MONOTONIC, &t1);
-    if (failed)
+    if (work.failed)
     {
         fprintf(stderr, "out of memory while compressing the events\n");
         exit(1); // blocks that are done were released from the raw stream, there is nothing to go back to
@@ -433,6 +432,24 @@ static int64_t count_note_ons(const uint8_t* p, const uint8_t* end)
     return notes;
 }
 
+static void count_segments(void* ctx, int part, int parts)
+{
+    const int64_t segs = *(const int64_t*)ctx;
+    EvReader rd = {0};
+#ifdef ZSTD_EVENTS
+    rd.winBlocks = 8;
+#endif
+    for (int64_t k = parallel_from(segs, part, parts), end = parallel_from(segs, part + 1, parts); k < end; k++)
+    {
+        const int64_t g1 = (k + 1) << NOTE_ANCHOR_SHIFT;
+        const int64_t from = tmAnchorOff[k];
+        const int64_t to = g1 <= activetickcount ? tmAnchorOff[k + 1] : tmTotalBytes;
+        const uint8_t* b = ev_base(&rd, from, to);
+        noteAnchor[k] = (uint64_t)count_note_ons(b + from, b + to);
+    }
+    ev_reader_free(&rd);
+}
+
 // noteAnchor[k]: note ons before tick group k * NOTE_ANCHOR_STRIDE. counted once the stream is complete (the parser does not keep
 // the note ons of every group): a segment of STRIDE groups is whole runs, so it can be walked on its own, and the segments are
 // shared out in contiguous parts so that every thread reads the stream forward (with ZSTD_EVENTS through its own window).
@@ -440,28 +457,8 @@ static int64_t count_note_ons(const uint8_t* p, const uint8_t* end)
 void Notes_BuildAnchors(void)
 {
     if (activetickcount <= 0 || noteAnchor == NULL || !Events_Present() || !Timing_Present()) return;
-    const int64_t segs = ((activetickcount - 1) >> NOTE_ANCHOR_SHIFT) + 1;
-    #ifdef _OPENMP
-        #pragma omp parallel
-    #endif
-    {
-        EvReader rd = {0};
-#ifdef ZSTD_EVENTS
-        rd.winBlocks = 8;
-#endif
-        #ifdef _OPENMP
-            #pragma omp for schedule(static)
-        #endif
-        for (int64_t k = 0; k < segs; k++)
-        {
-            const int64_t g1 = (k + 1) << NOTE_ANCHOR_SHIFT;
-            const int64_t from = tmAnchorOff[k];
-            const int64_t to = g1 <= activetickcount ? tmAnchorOff[k + 1] : tmTotalBytes;
-            const uint8_t* b = ev_base(&rd, from, to);
-            noteAnchor[k] = (uint64_t)count_note_ons(b + from, b + to);
-        }
-        ev_reader_free(&rd);
-    }
+    int64_t segs = ((activetickcount - 1) >> NOTE_ANCHOR_SHIFT) + 1;
+    parallel_run((int)(segs < parallel_max() ? segs : parallel_max()), count_segments, &segs);
     uint64_t before = 0;
     for (int64_t k = 0; k < segs; k++)
     {

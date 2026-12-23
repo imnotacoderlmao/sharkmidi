@@ -10,6 +10,7 @@ static struct
     char* fonts[MAX_FONTS];
     int numFonts;
     int layers, effects;
+    int stamps, adaptive;           // see stamp.h and spikes.h
     int buffer;                     // milliseconds, 0: not set
     float volume;                   // 1 is the usual one
 } settings;
@@ -59,6 +60,8 @@ static int read_settings(const char* path)
         else if (!strcmp(name, "layers")) settings.layers = atoi(value);
         else if (!strcmp(name, "buffer")) settings.buffer = atoi(value) > 0 ? atoi(value) : 1;
         else if (!strcmp(name, "effects")) settings.effects = atoi(value) != 0;
+        else if (!strcmp(name, "stamps")) settings.stamps = atoi(value) != 0;
+        else if (!strcmp(name, "adaptive")) settings.adaptive = atoi(value) != 0;
         else if (!strcmp(name, "volume")) settings.volume = (float)atof(value);
         else SYNTH_LOG("sharksynth: %s: there is no setting \"%s\"\n", path, name);
     }
@@ -90,6 +93,8 @@ static int settings_load(char* path, size_t size, int* usual)
     settings.layers = 32;
     settings.buffer = 0;
     settings.effects = 1;
+    settings.stamps = 1;
+    settings.adaptive = 0;
     settings.volume = 1.f;
     char dir[3072];
     *usual = 0;
@@ -112,6 +117,11 @@ static int settings_load(char* path, size_t size, int* usual)
     return there;
 }
 
+static void settings_switches(void) // the ones that can change while it plays
+{
+    atomic_store(&stampsEnabled, settings.stamps);
+    atomic_store(&spikesEnabled, settings.adaptive);
+}
 static float settings_volume(void) { return 0.7f * settings.volume; }                                  // for audioSettings.volume
 static int settings_frames(void) { return (settings.buffer * RATE / 1000 + BLOCK - 1) / BLOCK * BLOCK; } // for audioEngine.playTarget
 #endif

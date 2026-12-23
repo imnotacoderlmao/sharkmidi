@@ -6,7 +6,7 @@ to_lower = $(shell printf '%s' "$(1)" | tr '[:upper:]' '[:lower:]')
 to_upper = $(shell printf '%s' "$(1)" | tr '[:lower:]' '[:upper:]')
 
 do_compile_native ?= false
-multiprocessing ?= false
+multiprocessing ?= true
 debug ?= false
 use_tsc ?= false
 headless ?= false
@@ -15,7 +15,7 @@ stats_thread ?= false
 builtin_synth ?= true
 
 IS_NATIVE   := $(call to_lower,$(do_compile_native))
-USE_OPENMP  := $(call to_lower,$(multiprocessing))
+USE_THREADS := $(call to_lower,$(multiprocessing))
 IS_DEBUG    := $(call to_lower,$(debug))
 USE_TSC     := $(call to_lower,$(use_tsc))
 IS_HEADLESS := $(call to_lower,$(headless))
@@ -62,9 +62,8 @@ ifeq ($(IS_NATIVE),true)
     CFLAGS += -march=native
 endif
 
-ifeq ($(USE_OPENMP),true)
-    CFLAGS  += -fopenmp
-    LDFLAGS += -fopenmp
+ifneq ($(USE_THREADS),true)
+    CFLAGS += -DSINGLE_THREADED
 endif
 
 SRC_DIRS := . parse playback synth third_party
@@ -118,11 +117,11 @@ ifneq ($(APP_GOALS),)
         $(error GLFW/glfw3.h not found$(if $(GLFW_DIR), in "$(GLFW_DIR)/include"). install glfw (arch: glfw, debian/ubuntu: libglfw3-dev), or download it from https://www.glfw.org/download and run make GLFW_DIR=(the folder with include in it). headless=true does without)
     endif
     ifneq ($(IS_MINGW),)
-        GLFW_FLAGS += -lglfw3 -mconsole -lopengl32 -lgdi32 -luser32 -lkernel32
+        GLFW_FLAGS += -lglfw3 -mconsole -lgdi32 -luser32 -lkernel32
     else ifneq ($(if $(GLFW_DIR),$(call has_file,"$(GLFW_DIR)/lib/libglfw3.a")$(call has_file,"$(GLFW_DIR)/lib64/libglfw3.a")),)
-        GLFW_FLAGS += -lglfw3 -lGL -ldl -lm
+        GLFW_FLAGS += -lglfw3 -ldl -lm
     else
-        GLFW_FLAGS += -lglfw -lGL $(if $(GLFW_DIR),-Wl$(comma)-rpath$(comma)"$(GLFW_DIR)/lib" -Wl$(comma)-rpath$(comma)"$(GLFW_DIR)/lib64")
+        GLFW_FLAGS += -lglfw $(if $(GLFW_DIR),-Wl$(comma)-rpath$(comma)"$(GLFW_DIR)/lib" -Wl$(comma)-rpath$(comma)"$(GLFW_DIR)/lib64")
     endif
 endif
 endif
@@ -140,7 +139,7 @@ $(TARGET): $(OBJS)
 	$(CC) $(OBJS) -o $@ $(LDFLAGS) $(GLFW_FLAGS)
 	@printf "\nsharkmidi built!\n"
 	@printf "do_compile_native   = %s\n" "$(call to_upper,$(IS_NATIVE))"
-	@printf "multiprocessing     = %s\n" "$(call to_upper,$(USE_OPENMP))"
+	@printf "multiprocessing     = %s\n" "$(call to_upper,$(USE_THREADS))"
 	@printf "debug               = %s\n" "$(call to_upper,$(IS_DEBUG))"
 	@printf "use_tsc             = %s\n" "$(call to_upper,$(USE_TSC))"
 	@printf "headless            = %s\n" "$(call to_upper,$(IS_HEADLESS))"
@@ -160,13 +159,13 @@ $(BUILD_DIR)/%.o: %.c
 
 # sharksynth: the synth as a library that players use in place of OmniMIDI, see README. in a folder of its own, next to sharkmidi it would be loaded instead of OmniMIDI
 SHARKSYNTH_LIB   := $(BUILD_DIR)/sharksynth/$(if $(IS_MINGW),OmniMIDI.dll,libOmniMIDI.so)
-SHARKSYNTH_FLAGS := $(filter-out -DBUILTIN_SYNTH -DNOT_HEADLESS -fopenmp,$(CFLAGS)) -DSYNTH_LIVE -fvisibility=hidden $(if $(IS_MINGW),,-fPIC)
+SHARKSYNTH_FLAGS := $(filter-out -DBUILTIN_SYNTH -DNOT_HEADLESS -DSINGLE_THREADED,$(CFLAGS)) -DSYNTH_LIVE -fvisibility=hidden $(if $(IS_MINGW),,-fPIC)
 SHARKSYNTH_OBJS  := $(BUILD_DIR)/sharksynth/sharksynth.o $(BUILD_DIR)/sharksynth/audio_io.o
 
 sharksynth: $(SHARKSYNTH_LIB)
 
 $(SHARKSYNTH_LIB): $(SHARKSYNTH_OBJS)
-	$(CC) -shared $(SHARKSYNTH_OBJS) -o $@ $(filter-out -fopenmp -lzstd,$(LDFLAGS)) $(if $(IS_MINGW),-static -lwinmm -lole32,-ldl)
+	$(CC) -shared $(SHARKSYNTH_OBJS) -o $@ $(filter-out -lzstd,$(LDFLAGS)) $(if $(IS_MINGW),-static -lwinmm -lole32,-ldl)
 	@printf "\n$@ built!\n"
 
 $(BUILD_DIR)/sharksynth/%.o: synth/%.c

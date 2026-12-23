@@ -38,6 +38,8 @@ static inline float limiterWatch(LimiterRelease *r, float needed, int samples) {
 }
 
 #include "compressor.h" /* uses limiterWatch */
+#include "spikes.h"
+#include "subsonic.h"
 
 /* The gain one sample later if nothing holds it down. The release is slower the more has been turned down lately, which keeps dense music steady.
  * But when more gain would have been fine for a while (see limiterWatch), a loud part is over: then the gain quickly returns to what was needed in that time
@@ -72,8 +74,15 @@ static void applyOutputLimiter(float *stereo, int frames) {
         return;
     }
 
+    int adaptive = atomic_load_explicit(&spikesEnabled, memory_order_relaxed);
     for (int i = 0; i < frames; i++) {
         float x[2] = { stereo[i * 2] * audioSettings.volume, stereo[i * 2 + 1] * audioSettings.volume };
+        subsonicRun(x);
+        if (adaptive || spikes.mix > 0.f) { /* switched off, it fades out first */
+            spikesRun(x, adaptive);
+        } else {
+            spikes.ready = 0; /* it starts afresh */
+        }
         if (COMPRESSOR) {
             compressorRun(x);
         }

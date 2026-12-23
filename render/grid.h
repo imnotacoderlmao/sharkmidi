@@ -6,6 +6,7 @@
 #include <string.h>
 #include "../misc/util.h"
 #include "../parse/midistorage.h"
+#include "../parse/parallel.h"
 // the picture of notes that are all in their own rows (no pitch bend) is 128 lanes, and a lane shows one colour in every column of
 // pixels. so the picture is a grid of columns x 128 cells, and this is the decoder that makes it straight from the events, a
 // column at a time. it keeps no notes: a note that does not sound in the middle of any column leaves no trace, which in a dense
@@ -151,9 +152,8 @@ static uint32_t __attribute__((noinline)) gk_alloc(Decoder* d, uint32_t track, u
 {
     int32_t b;
     uint32_t blocks;
-#ifdef _OPENMP
-    #pragma omp critical(gk_blocks)
-#endif
+    static pthread_mutex_t lock = PTHREAD_MUTEX_INITIALIZER;
+    pthread_mutex_lock(&lock);
     {
         int32_t* at = &gkChan[((int64_t)track << 4) | channel];
         if (*at < 0)
@@ -164,6 +164,7 @@ static uint32_t __attribute__((noinline)) gk_alloc(Decoder* d, uint32_t track, u
         b = *at;
         blocks = gkBlocks;
     }
+    pthread_mutex_unlock(&lock);
     gk_room(d, blocks);
     return (uint32_t)b;
 }
@@ -450,8 +451,6 @@ static void decode_columns(Decoder* d, int row, int n)
 }
 
 #define GRID_AT(c) ((row + (c)) % gcW)
-#ifdef _OPENMP
-#include <omp.h>
 #include "../parse/parser.h"
 // ---- a big view by several threads ----------------------------------------------------------------------------------------
 // after a zoom or a seek all columns are new, and in a dense file that is millions of events. the columns are cut in parts of about as many
@@ -507,10 +506,43 @@ static void parts_connect(Decoder** part, int parts, uint32_t key)
     }
 }
 
+typedef struct { Decoder** part; const int* first; int row; } PartsWork; // first: the first column of every part
+
+static void parts_find(void* ctx, int i, int parts) // of the last part it is not needed, there is no call for it
+{
+    (void)parts;
+    const PartsWork* w = ctx;
+    const int row = w->row, *first = w->first;
+    Decoder* d = w->part[i];
+    if (i == 0) { decode_columns(d, row, first[1]); return; } // what sounds is known here
+    grid_silence(d);
+    if (d->extra) memset(d->extra, 0, (size_t)d->blocks * 128 * sizeof(uint32_t));
+    walk_seek(d, gcTick[GRID_AT(first[i] - 1)] + 1);
+    walk_to(d, gcTick[GRID_AT(first[i + 1] - 1)], early_events);
+}
+
+static void parts_join(void* ctx, int i, int parts)
+{
+    const PartsWork* w = ctx;
+    for (int64_t key = parallel_from(128, i, parts); key < parallel_from(128, i + 1, parts); key++) parts_connect(w->part, parts, (uint32_t)key);
+}
+
+static void parts_decode(void* ctx, int i, int parts)
+{
+    (void)parts;
+    if (i == 0) return; // that is done
+    const PartsWork* w = ctx;
+    const int row = w->row, *first = w->first;
+    Decoder* d = w->part[i];
+    d->notes = 0;
+    walk_seek(d, gcTick[GRID_AT(first[i] - 1)] + 1);
+    decode_columns(d, GRID_AT(first[i]), first[i + 1] - first[i]);
+}
+
 static int decode_parallel(int row, int n)
 {
     const int64_t from = grid.time.off, bytes = offset_after(gcTick[GRID_AT(n - 1)]) - from;
-    int parts = (int)MIN(MIN(omp_get_max_threads(), GRID_THREADS), bytes / GRID_PART);
+    int parts = (int)MIN(MIN(parallel_max(), GRID_THREADS), bytes / GRID_PART);
     if (parts < 3 || gkBlocks > 4096) return 0; // every thread has all the slots
     int first[GRID_THREADS + 1] = {0};
     first[parts] = n;
@@ -534,27 +566,11 @@ static int decode_parallel(int row, int n)
         part[i] = gridHelp[i];
     }
 
-    #pragma omp parallel for schedule(static, 1) num_threads(parts)
-    for (int i = 0; i < parts - 1; i++) // of the last one it is not needed
-    {
-        Decoder* d = part[i];
-        if (i == 0) { decode_columns(d, row, first[1]); continue; } // what sounds is known here
-        grid_silence(d);
-        if (d->extra) memset(d->extra, 0, (size_t)d->blocks * 128 * sizeof(uint32_t));
-        walk_seek(d, gcTick[GRID_AT(first[i] - 1)] + 1);
-        walk_to(d, gcTick[GRID_AT(first[i + 1] - 1)], early_events);
-    }
+    PartsWork work = {part, first, row};
+    parallel_run(parts - 1, parts_find, &work);
     for (int i = 0; i < parts; i++) gk_room(part[i], gkBlocks);
-    #pragma omp parallel for schedule(static) num_threads(parts)
-    for (uint32_t key = 0; key < 128; key++) parts_connect(part, parts, key);
-    #pragma omp parallel for schedule(static, 1) num_threads(parts)
-    for (int i = 1; i < parts; i++)
-    {
-        Decoder* d = part[i];
-        d->notes = 0;
-        walk_seek(d, gcTick[GRID_AT(first[i] - 1)] + 1);
-        decode_columns(d, GRID_AT(first[i]), first[i + 1] - first[i]);
-    }
+    parallel_run(parts, parts_join, &work);
+    parallel_run(parts, parts_decode, &work);
     for (int i = 1; i < parts; i++)
     {
         for (int c = first[i]; c < first[i + 1]; c++) gcNotes[GRID_AT(c)] += grid.notes;
@@ -572,13 +588,10 @@ static int decode_parallel(int row, int n)
     grid.group = d->group;
     return 1;
 }
-#endif
 
 static void grid_decode(int row, int n)
 {
-#ifdef _OPENMP
     if (n >= 64 && decode_parallel(row, n)) return;
-#endif
     decode_columns(&grid, row, n);
 }
 

@@ -30,6 +30,7 @@ int Synth_IsFont(const char* path)
 static int start_engine(void)
 {
     if (running) return 1;
+    settings_switches(); // before the environment is read
     if (!audioStart()) { puts("no memory or thread for the synth"); return 0; }
     if (!settings.effects) atomic_store(&effectsEnabled, 0);
     if (settings.buffer) audioEngine.playTarget = audioEngine.leastTarget = settings_frames();
@@ -84,6 +85,11 @@ static int read_config(void) // with fontLock
     audioSettings.volume = settings_volume();
     if (settings.layers != layers) Synth_SetLayers(settings.layers); // otherwise it stays what it was set to with the keys
     if (running && settings.effects != effectsOn) atomic_store(&effectsEnabled, settings.effects);
+    if (running)
+    {
+        settings_switches();
+        printf("\nstamps %s, adaptive %s\n", settings.stamps ? "on" : "off", settings.adaptive ? "on" : "off");
+    }
     int other = count != settings.numFonts;
     for (int i = 0; i < count; i++)
     {

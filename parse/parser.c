@@ -1,5 +1,6 @@
 #include "parser.h"
 #include "midistorage.h"
+#include "parallel.h"
 #include "../misc/typed-array.h"
 #include "../misc/util.h"
 #include "../playback/timer.h"
@@ -13,15 +14,6 @@
 #include <sys/stat.h>
 #include <string.h>
 #include <stdarg.h>
-#ifdef _OPENMP
-#include <omp.h>
-#endif
-
-#ifdef _OPENMP
-    #define ATOMIC_ADD(a, b) __atomic_fetch_add(&(a), (b), __ATOMIC_RELAXED)
-#else
-    #define ATOMIC_ADD(a, b) ((a) += (b))
-#endif
 
 typedef struct
 {
@@ -90,6 +82,7 @@ typedef struct
     TimeSigEvent_arr timesigs;
     BendEvent_arr bends;
     SysExEvent_arr sysexs;
+    int64_t toldBytes, toldNotes;    // what read_progress knows of already
 } TrackScan;
 #define SCAN_PAD 16 // spare bytes after ev, the copy reads past the end
 
@@ -130,9 +123,11 @@ static void retire_filename(void)
     owned_filename = NULL;
 }
 
-static char static_filename_buf[512];
+// also shows it in place of the name. the window reads that without a lock, so the next text goes into another buffer. not from two threads at once
 static void updatestatsandprint(const char* fmt, ...)
 {
+    static char texts[4][512];
+    static int last;
     va_list args;
     char temp[512];
 
@@ -143,7 +138,8 @@ static void updatestatsandprint(const char* fmt, ...)
     fputs(temp, stdout);
     fflush(stdout);
 
-    char *src = temp, *dst = static_filename_buf;
+    last = (last + 1) % 4;
+    char *src = temp, *dst = texts[last];
     while (*src)
     {
         if (*src != '\n' && *src != '\r')
@@ -152,7 +148,7 @@ static void updatestatsandprint(const char* fmt, ...)
     }
     *dst = '\0';
 
-    filename = static_filename_buf;
+    __atomic_store_n(&filename, texts[last], __ATOMIC_RELEASE);
 }
 
 // ---- reading the file ------------------------------------------------------------------------------------------
@@ -190,9 +186,8 @@ static void io_want(int thread, int64_t at, int64_t upto)
         if (upto - slowest <= io_lead || at <= slowest) break;
         os_sleep_ms(1);
     }
-    #ifdef _OPENMP
-        #pragma omp critical(iorequest)
-    #endif
+    static pthread_mutex_t lock = PTHREAD_MUTEX_INITIALIZER;
+    pthread_mutex_lock(&lock);
     {
         int64_t next = io_next;
         const int64_t end = MIN(upto + IO_AHEAD, (int64_t)fileLen);
@@ -203,6 +198,7 @@ static void io_want(int thread, int64_t at, int64_t upto)
         }
         __atomic_store_n(&io_next, next, __ATOMIC_RELEASE);
     }
+    pthread_mutex_unlock(&lock);
 }
 
 #if defined(_WIN32) || defined(_WIN64)
@@ -517,6 +513,41 @@ static void __attribute__((noinline)) scan_reserve(TrackScan* ts, int64_t pos, i
     need_memory(ts->ev && ts->groups, "the events of a track");
 }
 
+// the line that says how far it is. the threads tell what they have read about every megabyte, and it is printed when that makes one more,
+// but not more often than a screen can show it
+#define PROGRESS_BYTES (1 << 20)
+#define PROGRESS_SEC (1.0 / 60)
+static int64_t readBytes, readNotes;
+static int32_t readTracks;
+static double progressTime; // of the last one, under the lock
+static pthread_mutex_t progressLock = PTHREAD_MUTEX_INITIALIZER;
+
+static void print_progress(void) // with the lock, so that it never goes back
+{
+    updatestatsandprint("%s tracks read, at %s / %s MB, %s notes\r", AddCommas(__atomic_load_n(&readTracks, __ATOMIC_RELAXED)), AddCommas(__atomic_load_n(&readBytes, __ATOMIC_RELAXED) >> 20),
+                        AddCommas((int64_t)(fileLen >> 20)), AddCommas(__atomic_load_n(&readNotes, __ATOMIC_RELAXED)));
+}
+
+// bytes and notes: of the track, up to now
+static void __attribute__((noinline)) read_progress(TrackScan* ts, int64_t bytes, int64_t notes, int done)
+{
+    const int64_t more = bytes - ts->toldBytes;
+    if (more < PROGRESS_BYTES && !done) return;
+    __atomic_fetch_add(&readNotes, notes - ts->toldNotes, __ATOMIC_RELAXED);
+    __atomic_fetch_add(&readTracks, done, __ATOMIC_RELAXED);
+    const int64_t before = __atomic_fetch_add(&readBytes, more, __ATOMIC_RELAXED);
+    ts->toldBytes = bytes;
+    ts->toldNotes = notes;
+    if (before / PROGRESS_BYTES == (before + more) / PROGRESS_BYTES || pthread_mutex_trylock(&progressLock) != 0) return; // or somebody else is at it
+    const double now = get_time();
+    if (now - progressTime >= PROGRESS_SEC)
+    {
+        progressTime = now;
+        print_progress();
+    }
+    pthread_mutex_unlock(&progressLock);
+}
+
 static NOIPA void ScanTrack(const uint8_t* p, const uint8_t* trackEnd, TrackScan* ts, uint32_t trk, int thread)
 {
     int64_t abs = 0;                // tick of the open group
@@ -529,6 +560,7 @@ static NOIPA void ScanTrack(const uint8_t* p, const uint8_t* trackEnd, TrackScan
     int64_t pos = 0, gstart = 0; // gstart: where the open group starts
     int64_t n = 0, count = 0;    // closed groups: their bytes in groups, how many
     const uint8_t* segEnd = p;      // there is room for what is before this
+    const uint8_t* const trackStart = p;
 
     // closes the open group if there are events in it and FLUSH is 1. there is no branch on it, the time advances too irregularly to
     // predict: the pair is always written, the index only moves if the group really ended. the last event's run ends with it, since no
@@ -564,6 +596,7 @@ static NOIPA void ScanTrack(const uint8_t* p, const uint8_t* trackEnd, TrackScan
         {
             segEnd = trackEnd - p > SCAN_SEG ? p + SCAN_SEG : trackEnd;
             io_want(thread, p - filePtr, segEnd - filePtr);
+            read_progress(ts, p - trackStart, notes, 0);
             ts->groupBytes = n;
             scan_reserve(ts, pos, segEnd - p);
             out = ts->ev;
@@ -984,6 +1017,29 @@ static int64_t tick_of_rank(const TickSet* s, int64_t r)
     return (lo << 6) + __builtin_ctzll(x);
 }
 
+typedef struct { uint64_t* bits; const TrackScan* ts; int64_t tracks, next; } MarkWork;
+static void mark_ticks(void* ctx, int part, int parts)
+{
+    (void)part; (void)parts;
+    MarkWork* w = ctx;
+    uint64_t* bits = w->bits;
+    for (int64_t t; (t = parallel_next(&w->next, 1)) < w->tracks;)
+    {
+        const uint8_t* p = w->ts[t].groups;
+        int64_t tick = 0;
+        for (int64_t j = 0; j < w->ts[t].groupCount; j++)
+        {
+            uint64_t dt, size;
+            p = pair_get(p, &dt, &size);
+            tick += (int64_t)dt;
+            const uint64_t mask = 1ull << (tick & 63);
+            // most ticks are already marked by another track, a plain read keeps the cache line shared
+            if (!(__atomic_load_n(&bits[tick >> 6], __ATOMIC_RELAXED) & mask))
+                __atomic_fetch_or(&bits[tick >> 6], mask, __ATOMIC_RELAXED);
+        }
+    }
+}
+
 // 0: the bitmap would be big next to the groups (very sparse, very long files), or there is no memory for it
 static int tick_set(TickSet* s, const TrackScan* ts, int32_t tracks, int64_t groups)
 {
@@ -993,24 +1049,8 @@ static int tick_set(TickSet* s, const TrackScan* ts, int32_t tracks, int64_t gro
     s->before = malloc((size_t)s->words * sizeof(uint32_t));
     if (s->bits && s->before)
     {
-        #ifdef _OPENMP
-            #pragma omp parallel for schedule(dynamic, 1)
-        #endif
-        for (int32_t t = 0; t < tracks; t++)
-        {
-            const uint8_t* p = ts[t].groups;
-            int64_t tick = 0;
-            for (int64_t j = 0; j < ts[t].groupCount; j++)
-            {
-                uint64_t dt, size;
-                p = pair_get(p, &dt, &size);
-                tick += (int64_t)dt;
-                const uint64_t mask = 1ull << (tick & 63);
-                // most ticks are already marked by another track, a plain read keeps the cache line shared
-                if (!(__atomic_load_n(&s->bits[tick >> 6], __ATOMIC_RELAXED) & mask))
-                    __atomic_fetch_or(&s->bits[tick >> 6], mask, __ATOMIC_RELAXED);
-            }
-        }
+        MarkWork work = {s->bits, ts, tracks, 0};
+        parallel_run(parallel_max(), mark_ticks, &work);
         for (int64_t w = 0; w < s->words; w++)
         {
             s->before[w] = (uint32_t)s->count;
@@ -1073,6 +1113,81 @@ static void merge_chunk(MergeOut* m, const TrackScan* ts, int32_t tracks, const 
     free(events);
 }
 
+typedef struct
+{
+    const TrackScan* ts;
+    TrackFreed* freed;
+    const TickSet* s;
+    const int64_t *rank, *tick; // of the start of every chunk
+    TrackPos* at;               // where every track is there
+    MergeOut* out;
+    uint8_t* done;
+    int64_t tracks, chunks, groups;
+    int64_t next;
+    int busy;
+    int64_t below;              // all chunks below this are done, only touched by the thread that has busy
+} ChunkWork;
+
+static void find_chunks(void* ctx, int part, int parts)
+{
+    (void)part; (void)parts;
+    ChunkWork* w = ctx;
+    const int64_t chunks = w->chunks, *tick = w->tick;
+    for (int64_t t; (t = parallel_next(&w->next, 1)) < w->tracks;)
+    {
+        TrackPos p = {.p = w->ts[t].groups};
+        const int64_t count = w->ts[t].groupCount;
+        for (int64_t c = 0; c <= chunks; c++)
+        {
+            while (p.n < count)
+            {
+                uint64_t dt, size;
+                const uint8_t* next = pair_get(p.p, &dt, &size);
+                if (p.tick + (int64_t)dt >= tick[c]) break;
+                p = (TrackPos){next, p.tick + (int64_t)dt, p.off + (int64_t)size + 1, p.n + 1};
+            }
+            w->at[t * (chunks + 1) + c] = p;
+        }
+    }
+}
+
+static void do_chunks(void* ctx, int part, int parts)
+{
+    (void)part; (void)parts;
+    ChunkWork* w = ctx;
+    const int64_t chunks = w->chunks, stride = chunks + 1;
+    MergeOut* out = w->out;
+    for (int64_t c; (c = parallel_next(&w->next, 1)) < chunks;)
+    {
+        MergeOut m = out[c]; // not next to the ones of the other threads
+        const int64_t count = (c + 1 < chunks ? out[c + 1].group : w->groups) - m.group;
+        merge_chunk(&m, w->ts, (int32_t)w->tracks, w->at + c, stride, count, w->s, w->rank[c], w->rank[c + 1], w->tick[c]);
+        m.time = realloc(m.time, (size_t)m.timeN + 1);
+        m.index = realloc(m.index, (size_t)m.indexN + 1);
+        out[c].time = m.time; out[c].timeN = m.timeN; out[c].timeCap = m.timeN + 1; // the others read group
+        out[c].index = m.index; out[c].indexN = m.indexN;
+        out[c].tick = m.tick; out[c].tickOff = m.tickOff;
+        __atomic_store_n(&w->done[c], 1, __ATOMIC_RELEASE);
+        if (!__atomic_exchange_n(&w->busy, 1, __ATOMIC_ACQUIRE))
+        {
+            int64_t upto = w->below;
+            while (upto < chunks && __atomic_load_n(&w->done[upto], __ATOMIC_ACQUIRE)) upto++;
+            if (upto > w->below && upto < chunks)
+            {
+                for (int64_t t = 0; t < w->tracks; t++) track_done(&w->ts[t], &w->freed[t], &w->at[t * stride + upto]);
+                #ifdef ZSTD_EVENTS
+                Events_Mark(out[upto].off); // nothing below it is written anymore
+                #endif
+            }
+            w->below = upto;
+            __atomic_store_n(&w->busy, 0, __ATOMIC_RELEASE);
+        }
+        #ifdef ZSTD_EVENTS
+        Events_Work(); // every thread that finishes a chunk helps with the blocks that are final
+        #endif
+    }
+}
+
 static MergeOut* merge_chunks(const TrackScan* ts, int32_t tracks, TrackFreed* freed, int64_t groups, const TickSet* s, int64_t* chunkCount)
 {
     // the table of where every track is at the start of every chunk is a limit when there are many tracks
@@ -1089,25 +1204,8 @@ static MergeOut* merge_chunks(const TrackScan* ts, int32_t tracks, TrackFreed* f
         rank[c] = c < chunks ? s->count * c / chunks & ~(int64_t)(TIMING_BLOCK - 1) : s->count;
         tick[c] = c < chunks ? tick_of_rank(s, rank[c]) : maxTick + 1;
     }
-    #ifdef _OPENMP
-        #pragma omp parallel for schedule(dynamic, 1)
-    #endif
-    for (int32_t t = 0; t < tracks; t++)
-    {
-        TrackPos p = {.p = ts[t].groups};
-        const int64_t count = ts[t].groupCount;
-        for (int64_t c = 0; c <= chunks; c++)
-        {
-            while (p.n < count)
-            {
-                uint64_t dt, size;
-                const uint8_t* next = pair_get(p.p, &dt, &size);
-                if (p.tick + (int64_t)dt >= tick[c]) break;
-                p = (TrackPos){next, p.tick + (int64_t)dt, p.off + (int64_t)size + 1, p.n + 1};
-            }
-            at[t * stride + c] = p;
-        }
-    }
+    ChunkWork work = {ts, freed, s, rank, tick, at, out, done, tracks, chunks, groups, 0, 0, 0};
+    parallel_run(parallel_max(), find_chunks, &work);
     int64_t group = 0, off = 0;
     for (int64_t c = 0; c < chunks; c++)
     {
@@ -1125,46 +1223,35 @@ static MergeOut* merge_chunks(const TrackScan* ts, int32_t tracks, TrackFreed* f
         group = groupEnd;
         off = end;
     }
-    int busy = 0;
-    int64_t below = 0; // all chunks below this are done, only touched by the thread that has busy
-    #ifdef _OPENMP
-        #pragma omp parallel for schedule(dynamic, 1)
-    #endif
-    for (int64_t c = 0; c < chunks; c++)
-    {
-        MergeOut m = out[c]; // not next to the ones of the other threads
-        const int64_t count = (c + 1 < chunks ? out[c + 1].group : groups) - m.group;
-        merge_chunk(&m, ts, tracks, at + c, stride, count, s, rank[c], rank[c + 1], tick[c]);
-        m.time = realloc(m.time, (size_t)m.timeN + 1);
-        m.index = realloc(m.index, (size_t)m.indexN + 1);
-        out[c].time = m.time; out[c].timeN = m.timeN; out[c].timeCap = m.timeN + 1; // the others read group
-        out[c].index = m.index; out[c].indexN = m.indexN;
-        out[c].tick = m.tick; out[c].tickOff = m.tickOff;
-        __atomic_store_n(&done[c], 1, __ATOMIC_RELEASE);
-        if (!__atomic_exchange_n(&busy, 1, __ATOMIC_ACQUIRE))
-        {
-            int64_t w = below;
-            while (w < chunks && __atomic_load_n(&done[w], __ATOMIC_ACQUIRE)) w++;
-            if (w > below && w < chunks)
-            {
-                for (int32_t t = 0; t < tracks; t++) track_done(&ts[t], &freed[t], &at[t * stride + w]);
-                #ifdef ZSTD_EVENTS
-                Events_Mark(out[w].off); // nothing below it is written anymore
-                #endif
-            }
-            below = w;
-            __atomic_store_n(&busy, 0, __ATOMIC_RELEASE);
-        }
-        #ifdef ZSTD_EVENTS
-        Events_Work(); // every thread that finishes a chunk helps with the blocks that are final
-        #endif
-    }
+    work.next = 0;
+    parallel_run((int)MIN(chunks, parallel_max()), do_chunks, &work);
     free(rank);
     free(tick);
     free(at);
     free(done);
     *chunkCount = chunks;
     return out;
+}
+
+typedef struct { MergeOut* out; const int64_t *timeAt, *indexAt; int64_t chunks, anchors, next; } JoinWork;
+static void join_chunks(void* ctx, int part, int parts) // every one is freed as soon as it is copied
+{
+    (void)part; (void)parts;
+    JoinWork* w = ctx;
+    const MergeOut* out = w->out;
+    const int64_t chunks = w->chunks, *timeAt = w->timeAt, *indexAt = w->indexAt;
+    for (int64_t c; (c = parallel_next(&w->next, 1)) < chunks;)
+    {
+        for (int64_t b = out[c].firstBlock; b < (c + 1 < chunks ? out[c + 1].firstBlock : tmBlocks); b++)
+            tmAnchorPos[b] += (uint64_t)timeAt[c];
+        if (out[c].timeN) memcpy(tmStream + timeAt[c], out[c].time, (size_t)out[c].timeN);
+        free(out[c].time);
+        if (!keepIndex) { free(out[c].index); continue; }
+        for (int64_t a = out[c].firstAnchor; a < (c + 1 < chunks ? out[c + 1].firstAnchor : w->anchors); a++)
+            trackGroups.anchors[a].pos += indexAt[c];
+        if (out[c].indexN) memcpy(trackGroups.data + indexAt[c], out[c].index, (size_t)out[c].indexN);
+        free(out[c].index);
+    }
 }
 
 // makes eventArr, the tick groups and the track index from the tracks, and frees those
@@ -1217,7 +1304,7 @@ static void merge_tracks(TrackScan* ts, int32_t tracks)
     tmBlocks = (activetickcount >> TIMING_BLOCK_SHIFT) + 1;
     tmTotalBytes = (int64_t)bytecount;
 
-    // the chunks one after the other. every one is freed as soon as it is copied
+    // the chunks one after the other
     int64_t* timeAt = malloc((size_t)(chunks + 1) * sizeof(int64_t));
     int64_t* indexAt = malloc((size_t)(chunks + 1) * sizeof(int64_t));
     need_memory(timeAt && indexAt, "the merge");
@@ -1237,21 +1324,8 @@ static void merge_tracks(TrackScan* ts, int32_t tracks)
     }
     need_memory(tmStream && (trackGroups.data || !keepIndex), "the tick groups and the track index");
     const int64_t anchors = (groups + TG_ANCHOR - 1) / TG_ANCHOR;
-    #ifdef _OPENMP
-        #pragma omp parallel for schedule(dynamic, 1)
-    #endif
-    for (int64_t c = 0; c < chunks; c++)
-    {
-        for (int64_t b = out[c].firstBlock; b < (c + 1 < chunks ? out[c + 1].firstBlock : tmBlocks); b++)
-            tmAnchorPos[b] += (uint64_t)timeAt[c];
-        if (out[c].timeN) memcpy(tmStream + timeAt[c], out[c].time, (size_t)out[c].timeN);
-        free(out[c].time);
-        if (!keepIndex) { free(out[c].index); continue; }
-        for (int64_t a = out[c].firstAnchor; a < (c + 1 < chunks ? out[c + 1].firstAnchor : anchors); a++)
-            trackGroups.anchors[a].pos += indexAt[c];
-        if (out[c].indexN) memcpy(trackGroups.data + indexAt[c], out[c].index, (size_t)out[c].indexN);
-        free(out[c].index);
-    }
+    JoinWork work = {out, timeAt, indexAt, chunks, anchors, 0};
+    parallel_run((int)MIN(chunks, parallel_max()), join_chunks, &work);
     if (out != &one) free(out);
     free(timeAt);
     free(indexAt);
@@ -1264,6 +1338,50 @@ static void free_track_index(void)
     trackGroups = (TrackGroupArr){0};
 }
 
+typedef struct { trackProperties_arr tracks; TrackScan* scans; int moretracks; } ReadWork;
+static void read_tracks(void* ctx, int thread, int threads)
+{
+    (void)threads;
+    static pthread_mutex_t turn = PTHREAD_MUTEX_INITIALIZER, sums = PTHREAD_MUTEX_INITIALIZER;
+    ReadWork* w = ctx;
+    for (;;)
+    {
+        // the next track: its header is right after the track before it. a thread that waits for its turn has no place in the
+        // file, the one that has the turn may be waiting in io_want for everybody else to move on
+        __atomic_store_n(&io_pos[thread].at, INT64_MAX, __ATOMIC_RELAXED);
+        int32_t i = -1;
+        trackProperties track = {0};
+        pthread_mutex_lock(&turn);
+        if (w->moretracks)
+        {
+            if (filePos < fileLen && trackAmount < MAX_TRACKS)
+            {
+                io_want(thread, (int64_t)filePos, (int64_t)filePos + 8);
+                w->moretracks = IndexTrack(&w->tracks);
+            }
+            else
+                w->moretracks = 0;
+            if (w->moretracks)
+            {
+                i = trackAmount - 1;
+                track = w->tracks.data[i];
+                __atomic_store_n(&io_pos[thread].at, track.start, __ATOMIC_RELAXED);
+            }
+        }
+        pthread_mutex_unlock(&turn);
+        if (i < 0) break;
+        TrackScan* ts = &w->scans[i];
+        ScanTrack(filePtr + track.start, filePtr + track.start + track.length, ts, (uint32_t)i, thread);
+        read_progress(ts, (int64_t)track.length + 8, ts->notes, 1); // 8: its header
+        pthread_mutex_lock(&sums);
+        eventcount += ts->events;
+        bytecount += ts->bytes;
+        totalnotes += ts->notes;
+        if (ts->endtick > maxTick) maxTick = ts->endtick;
+        pthread_mutex_unlock(&sums);
+    }
+}
+
 int LoadMIDI(const char* filepath)
 {
     UnloadMIDI();
@@ -1274,74 +1392,23 @@ int LoadMIDI(const char* filepath)
         return midiloaded;
         
     VerifyHeader();
-    trackProperties_arr tracks = {0};
     updatestatsandprint("reading events\n");
 
     // how many tracks there are is only known at the end of the file, and looking ahead would be a seek per track. the tables
     // are of the most there can be, memory that is never touched is never used
     TrackScan* scans = calloc(MAX_TRACKS, sizeof(TrackScan));
-    io_threads = 1;
-    #ifdef _OPENMP
-        io_threads = omp_get_max_threads();
-    #endif
+    io_threads = parallel_max();
     io_pos = malloc((size_t)io_threads * sizeof(IoPos));
     need_memory(scans && io_pos, "the track tables");
     for (int i = 0; i < io_threads; i++)
         io_pos[i].at = INT64_MAX;
     double start = get_time();
-    int32_t loadedtracks = 0;
-    int moretracks = 1;
-
-    #ifdef _OPENMP
-        #pragma omp parallel
-    #endif
-    {
-        int thread = 0;
-        #ifdef _OPENMP
-            thread = omp_get_thread_num();
-        #endif
-        for (;;)
-        {
-            // the next track: its header is right after the track before it. a thread that waits for its turn has no place in the
-            // file, the one that has the turn may be waiting in io_want for everybody else to move on
-            __atomic_store_n(&io_pos[thread].at, INT64_MAX, __ATOMIC_RELAXED);
-            int32_t i = -1;
-            trackProperties track = {0};
-            #ifdef _OPENMP
-                #pragma omp critical(nexttrack)
-            #endif
-            if (moretracks)
-            {
-                if (filePos < fileLen && trackAmount < MAX_TRACKS)
-                {
-                    io_want(thread, (int64_t)filePos, (int64_t)filePos + 8);
-                    moretracks = IndexTrack(&tracks);
-                }
-                else
-                    moretracks = 0;
-                if (moretracks)
-                {
-                    i = trackAmount - 1;
-                    track = tracks.data[i];
-                    __atomic_store_n(&io_pos[thread].at, track.start, __ATOMIC_RELAXED);
-                }
-            }
-            if (i < 0) break;
-            TrackScan* ts = &scans[i];
-            ScanTrack(filePtr + track.start, filePtr + track.start + track.length, ts, (uint32_t)i, thread);
-            ATOMIC_ADD(eventcount, ts->events);
-            ATOMIC_ADD(bytecount, ts->bytes);
-            ATOMIC_ADD(totalnotes, ts->notes);
-            #ifdef _OPENMP
-                #pragma omp critical(progress)
-            #endif
-            {
-                if (ts->endtick > maxTick) maxTick = ts->endtick;
-                loadedtracks++;
-                printf("%s tracks read, at %s / %s MB, %s notes\r", AddCommas(loadedtracks), AddCommas((track.start + track.length) >> 20), AddCommas(fileLen >> 20), AddCommas(totalnotes));
-            }
-        }
-    }
+    ReadWork work = {.scans = scans, .moretracks = 1};
+    readBytes = (int64_t)filePos; // the header of the file
+    readNotes = readTracks = 0;
+    progressTime = 0.0;
+    parallel_run(io_threads, read_tracks, &work);
+    print_progress(); // all of it
     free(io_pos);
     io_pos = NULL;
     munmap(filePtr, fileLen); // everything is in scans now
@@ -1410,7 +1477,7 @@ int LoadMIDI(const char* filepath)
     timesigArr = timesigs.data;
     timesigCount = (uint32_t)timesigs.count;
     sysexCount = sysexs.count;
-    trackProperties_arr_free(&tracks);
+    trackProperties_arr_free(&work.tracks);
     midiloaded = 1;
     retire_filename();
     owned_filename = (char*)getfilename(filepath);

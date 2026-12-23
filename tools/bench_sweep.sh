@@ -4,5 +4,5 @@
 # to compare two versions, build each in its own checkout
 set -e
 OUT=${1:-bench_sweep}
-${CC:-gcc} -O3 -fopenmp -march=native -fno-math-errno -w -I. tools/bench_sweep.c parse/*.c third_party/conmidi_digit_formatter.c -o "$OUT" -lm
+${CC:-gcc} -O3 -march=native -fno-math-errno -w -I. tools/bench_sweep.c parse/*.c third_party/conmidi_digit_formatter.c -o "$OUT" -lm -lpthread
 echo built "./$OUT"
