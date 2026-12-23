@@ -1,5 +1,6 @@
 #include "midistorage.h"
 #include "parallel.h"
+#include "../misc/console.h"
 #include <stddef.h>
 #include <stdio.h>
 #include <stdlib.h>
@@ -26,6 +27,7 @@ uint32_t timesigCount = 0;
 int64_t maxTick = 0, activetickcount = 0;
 const char* filename = "to load a midi, drag and drop one to the window";
 int filename_len = 0;
+uint8_t trackPalette[256][3];
 
 // index of the last signature that starts at or before key, in ticks or, with by_measure, in measures
 static uint32_t ts_find(int64_t key, int by_measure)
@@ -209,11 +211,10 @@ int Events_End(void)
     clock_gettime(CLOCK_MONOTONIC, &t1);
     if (work.failed)
     {
-        fprintf(stderr, "out of memory while compressing the events\n");
-        exit(1); // blocks that are done were released from the raw stream, there is nothing to go back to
+        Console_Fatal("out of memory while compressing the events"); // blocks that are done were released from the raw stream, there is nothing to go back to
     }
     uint64_t total = atomic_load(&compressedBytes);
-    printf("events compressed with zstd: %lld MB -> %lld MB (%.1f%%), the last %.2f s were after the parse\n", (long long)(totalBytes >> 20), (long long)(total >> 20),
+    Console_Note("events compressed with zstd: %lld MB -> %lld MB (%.1f%%), the last %.2f s were after the parse\n", (long long)(totalBytes >> 20), (long long)(total >> 20),
            100.0 * (double)total / (double)totalBytes, (double)(t1.tv_sec - t0.tv_sec) + (double)(t1.tv_nsec - t0.tv_nsec) * 1e-9);
 #ifndef ZSTD_EVENTS_KEEP_RAW
     free(eventArr);
@@ -261,7 +262,7 @@ const uint8_t* ev_refill(EvReader* r, int64_t from, int64_t to)
         r->n = 0;
         r->cap = n;
         r->win = (uint8_t*)calloc((size_t)(n << EV_BLOCK_SHIFT) + EV_SLACK, 1);
-        if (!r->win) { fprintf(stderr, "out of memory for the event window\n"); exit(1); }
+        if (!r->win) Console_Fatal("out of memory for the event window");
     }
     // keep what the old window has of [b0, b1)
     int64_t k0 = b0 > r->b0 ? b0 : r->b0;
@@ -282,7 +283,7 @@ const uint8_t* ev_refill(EvReader* r, int64_t from, int64_t to)
         size_t got = ZSTD_decompressDCtx(r->dctx, r->win + ((b - b0) << EV_BLOCK_SHIFT), (size_t)len, cblk[b], csize[b]);
         if (ZSTD_isError(got) || (int64_t)got != len)
         {
-            fprintf(stderr, "event block %lld is damaged\n", (long long)b);
+            Console_Warn("event block %lld is damaged\n", (long long)b);
             exit(1);
         }
     }

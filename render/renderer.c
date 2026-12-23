@@ -766,13 +766,7 @@ static void draw_cursor(float cursorX, float yBottom, float yTop)
 
 static void upload_palette(void)
 {
-    for (int i = 0; i < 256; i++)
-    {
-        uint32_t c = (uint32_t)(rand() % (0x1000000 - 0x808080) + 0x808080);
-        gridPalette[i][0] = (c >> 16) & 0xFF;
-        gridPalette[i][1] = (c >> 8) & 0xFF;
-        gridPalette[i][2] = c & 0xFF;
-    }
+    memcpy(gridPalette, trackPalette, sizeof(gridPalette)); // picked when the file was loaded, the bar in the terminal has the same
     glBindTexture(GL_TEXTURE_1D, paletteTex);
     glTexImage1D(GL_TEXTURE_1D, 0, GL_RGB8, 256, 0, GL_RGB, GL_UNSIGNED_BYTE, gridPalette);
     glTexParameteri(GL_TEXTURE_1D, GL_TEXTURE_MIN_FILTER, GL_NEAREST);
@@ -807,7 +801,7 @@ void Renderer_InitForMIDI(void)
     pitch_init();
     paletteUploadPending = 1;
     isInitialized = 1;
-    puts("renderer is ready");
+    Console_Note("renderer is ready");
 }
 
 void Renderer_ResetForUnload(void)

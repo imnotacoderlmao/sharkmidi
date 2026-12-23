@@ -5,6 +5,7 @@
 #include "../parse/midistorage.h"
 #include "KDMAPI.h"
 #include "../misc/util.h"
+#include "../misc/console.h"
 #include <string.h>
 #include <stdio.h>
 #include <stdlib.h>
@@ -146,7 +147,7 @@ static int send_packet(RingReader* a)
 static void* audiothread(void* args)
 {
     (void)args;
-    puts("audio thread intialized\n");
+    Console_Note("audio thread intialized");
     os_timer_init(); // timer slack on Linux is per thread, and the Windows timer handle is per source file
     RingReader reader = {0};
     while (!stopping && !atomic_load_explicit(&audio_quit, memory_order_relaxed))
@@ -182,7 +183,7 @@ int audiothread_entry(void)
         packet = malloc(RINGBUFFER_SIZE + 1);
     if (!ring || !packet)
     {
-        puts("out of memory for the audio ring, playing single threaded");
+        Console_Warn("out of memory for the audio ring, playing single threaded");
         return 0;
     }
     atomic_store(&ring_w, 0);
@@ -213,7 +214,7 @@ int Sound_Init(int singlethreaded)
     terminate_stream();
     if (!KDMAPI_Setup())
     {
-        printf("\nThis program requires OmniMIDI or a KDMAPI capable synth to have functioning audio!\n");
+        Console_Warn("This program requires OmniMIDI or a KDMAPI capable synth to have functioning audio!\n");
         return 0;
     }
     KDMAPI_InitializeKDMAPIStream();

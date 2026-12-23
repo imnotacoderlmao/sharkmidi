@@ -4,6 +4,7 @@
 #include "../playback/playback_thread.h"
 #include "../playback/timer.h"
 #include "../misc/util.h"
+#include "../misc/console.h"
 #include "../parse/parser.h"
 #include "../synth/sound.h"
 #include "../synth/builtin.h"
@@ -44,7 +45,7 @@ static void run_playlist(playlist_t* playlist)
         if (quitting) return;
         if (load_midi(files[i]))
         {
-            printf("\n%d/%d files played, %s is up next\n", i + 1, playlist_cnt, files[i]);
+            Console_Note("%d/%d files played, %s is up next\n", i + 1, playlist_cnt, files[i]);
             StartPlayback(singlethread);
             if (quitting) return; // Window_Shutdown unloads it
             Renderer_ResetForUnload();
@@ -95,7 +96,7 @@ static void run_remove_font(unsigned turn)
     if (!quitting && Synth_Fonts())
     {
         if (Synth_Fonts() == 1 && !stopping && !issynthinitiated) Sound_Init(singlethread); // it goes on with that one
-        if (!Synth_RemoveFont()) puts("\nno soundfonts left, KDMAPI plays again");
+        if (!Synth_RemoveFont()) Console_NoteAs("soundfonts", "no soundfonts left, KDMAPI plays again");
     }
     font_end();
 }
@@ -149,7 +150,7 @@ static GLFWwindow* win;
 
 static void glfw_error_callback(int code, const char* desc)
 {
-    fprintf(stderr, "GLFW error %d: %s\n", code, desc);
+    Console_Warn("GLFW error %d: %s", code, desc);
 }
 
 double delta_time = 0.0, last_time = 0.0, fps = 0.0;
@@ -190,7 +191,7 @@ static void key_callback(GLFWwindow* w, int key, int scancode, int action, int m
         if (key == GLFW_KEY_C)
         {
             trackcolors = !trackcolors;
-            printf("track coloring is %s on next load\n", trackcolors ? "TRUE" : "FALSE");
+            Console_NoteAs("track coloring", "track coloring is %s on next load", trackcolors ? C_GREEN "TRUE" C_END : C_RED "FALSE" C_END);
         }
         if (key == GLFW_KEY_D)
         {
@@ -219,7 +220,7 @@ static void key_callback(GLFWwindow* w, int key, int scancode, int action, int m
         if (key == GLFW_KEY_B)
         {
             singlethread = !singlethread;
-            printf("singlethread is now %s.\n", singlethread ? "TRUE" : "FALSE");
+            Console_NoteAs("singlethread", "singlethread is now %s.", singlethread ? C_GREEN "TRUE" C_END : C_RED "FALSE" C_END);
         }
         if (key == GLFW_KEY_Q)
         {
@@ -241,7 +242,7 @@ static void key_callback(GLFWwindow* w, int key, int scancode, int action, int m
     if (action != GLFW_RELEASE)
     {
         if (Synth_Active() && (key == GLFW_KEY_LEFT_BRACKET || key == GLFW_KEY_RIGHT_BRACKET))
-            printf("\nup to %d voices per key\n", Synth_SetLayers(key == GLFW_KEY_RIGHT_BRACKET? Synth_Layers() * 2 : Synth_Layers() / 2));
+            Console_NoteAs("layers", "up to %d voices per key", Synth_SetLayers(key == GLFW_KEY_RIGHT_BRACKET? Synth_Layers() * 2 : Synth_Layers() / 2));
 
         if (key == GLFW_KEY_RIGHT)
             clock_skip(tickscale);
@@ -327,7 +328,7 @@ int Window_Init(void)
     glfwSetErrorCallback(glfw_error_callback);
     if (!glfwInit())
     {
-        fprintf(stderr, "glfwInit failed\n");
+        Console_Warn("glfwInit failed");
         return 0;
     }
 
@@ -341,7 +342,7 @@ int Window_Init(void)
     win = glfwCreateWindow(1280, 720, "sharkmidi", NULL, NULL);
     if (!win)
     {
-        fprintf(stderr, "glfwCreateWindow failed\n");
+        Console_Warn("glfwCreateWindow failed");
         glfwTerminate();
         return 0;
     }
@@ -351,15 +352,15 @@ int Window_Init(void)
 
     if (!gladLoadGLLoader((GLADloadproc)glfwGetProcAddress))
     {
-        fprintf(stderr, "gladLoadGLLoader failed\n");
+        Console_Warn("gladLoadGLLoader failed");
         glfwTerminate();
         return 0;
     }
 
     glfwSetKeyCallback(win, key_callback);
 
-    printf("GL_VERSION: %s\n", glGetString(GL_VERSION));
-    printf("GL_RENDERER: %s\n", glGetString(GL_RENDERER));
+    Console_Note("GL_VERSION: %s", glGetString(GL_VERSION));
+    Console_Note("GL_RENDERER: %s", glGetString(GL_RENDERER));
     glBlendFunc(GL_SRC_ALPHA, GL_ONE_MINUS_SRC_ALPHA);
     return 1;
 }

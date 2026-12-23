@@ -2,6 +2,7 @@
 #define SHADERS_H
 
 #include "../third_party/glad/include/glad/glad.h"
+#include "../misc/console.h"
 #include <stddef.h>
 #include <stdio.h>
 #include <stdlib.h>
@@ -157,7 +158,7 @@ static GLuint compile_stage(GLenum type, const char* src)
     {
         char log[2048];
         glGetShaderInfoLog(shader, sizeof(log), NULL, log);
-        fprintf(stderr, "shader compile error:\n%s\n", log);
+        Console_Warn("shader compile error:\n%s", log);
         exit(1);
     }
     return shader;
@@ -177,7 +178,7 @@ static GLuint build_shader(const char* vert, const char* frag)
     {
         char log[2048];
         glGetProgramInfoLog(prog, sizeof(log), NULL, log);
-        fprintf(stderr, "shader link error:\n%s\n", log);
+        Console_Warn("shader link error:\n%s", log);
         exit(1);
     }
     glDeleteShader(v);

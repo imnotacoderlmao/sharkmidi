@@ -286,6 +286,7 @@ extern uint32_t ppq;
 extern int64_t maxTick, activetickcount;
 extern const char* filename;
 extern int filename_len;
+extern uint8_t trackPalette[256][3]; // new ones for every file. (track % 16) << 4 | channel, the track is 0 without trackcolors
 // note ons in the tick groups before idx (the whole file for idx >= activetickcount)
 int64_t Notes_Before(int64_t idx);
 // fills noteAnchor from the finished stream

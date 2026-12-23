@@ -406,7 +406,7 @@ static const char* sfz_directive(Sfz* z, const char* p)
             size_t size;
             char* text = path && z->depth < SFZ_MAX_INCLUDES ? font_read_file(path, &size) : NULL;
             if (text) { z->depth++; sfz_text(z, text); z->depth--; }
-            else SYNTH_LOG("sfz: can't include %s\n", name);
+            else SYNTH_WARN("sfz: can't include %s\n", name);
             free(text);
             free(path);
             free(name);
@@ -594,15 +594,15 @@ static tsf* sfz_build(Sfz* z, const char* path)
         if (!f->used) continue;
         if (!f->ok)
         {
-            if (missing++ < 5) SYNTH_LOG("sfz: %s %s\n", f->path || *f->name == '*' ? "can't play (only wav and flac)" : "can't find", f->name);
+            if (missing++ < 5) SYNTH_WARN("sfz: %s %s\n", f->path || *f->name == '*' ? "can't play (only wav and flac)" : "can't find", f->name);
             continue;
         }
         f->at = total;
         total += (size_t)(f->sound.frames + TSF_SAMPLE_PADDING) * (f->sound.channels > 1 ? 2 : 1);
     }
-    if (missing > 5) SYNTH_LOG("sfz: and %d more\n", missing - 5);
+    if (missing > 5) SYNTH_WARN("sfz: and %d more\n", missing - 5);
     if (!total) return NULL;
-    if (total > FONT_MAX_SAMPLES) { SYNTH_LOG("%s is too big, there is room for 2 billion samples\n", path); return NULL; }
+    if (total > FONT_MAX_SAMPLES) { SYNTH_WARN("%s is too big, there is room for 2 billion samples\n", path); return NULL; }
 
     tsf* font = calloc(1, sizeof(*font));
     feed_need(font);
@@ -611,7 +611,7 @@ static tsf* sfz_build(Sfz* z, const char* path)
     struct tsf_region* regions = malloc((size_t)kept * 2 * sizeof(*regions));
     if (!font->fontSamples || !font->presets || !regions)
     {
-        SYNTH_LOG("out of memory for %s\n", path);
+        SYNTH_WARN("out of memory for %s\n", path);
         free(regions);
         tsf_close(font);
         return NULL;
@@ -666,7 +666,7 @@ static tsf* sfz_load(const char* path)
 {
     size_t size;
     char* text = font_read_file(path, &size);
-    if (!text) { SYNTH_LOG("can't open %s\n", path); return NULL; }
+    if (!text) { SYNTH_WARN("can't open %s\n", path); return NULL; }
     Sfz* z = calloc(1, sizeof(*z));
     feed_need(z);
     size_t dir = strlen(path);

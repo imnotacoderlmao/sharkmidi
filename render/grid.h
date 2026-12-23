@@ -5,6 +5,7 @@
 #include <stdlib.h>
 #include <string.h>
 #include "../misc/util.h"
+#include "../misc/console.h"
 #include "../parse/midistorage.h"
 #include "../parse/parallel.h"
 // the picture of notes that are all in their own rows (no pitch bend) is 128 lanes, and a lane shows one colour in every column of
@@ -15,8 +16,7 @@
 
 static void grid_oom(void)
 {
-    fprintf(stderr, "out of memory for the notes on the screen\n");
-    exit(1);
+    Console_Fatal("out of memory for the notes on the screen");
 }
 
 // ---- what sounds ---------------------------------------------------------------------------------------------------------

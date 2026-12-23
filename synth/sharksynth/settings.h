@@ -63,7 +63,7 @@ static int read_settings(const char* path)
         else if (!strcmp(name, "stamps")) settings.stamps = atoi(value) != 0;
         else if (!strcmp(name, "adaptive")) settings.adaptive = atoi(value) != 0;
         else if (!strcmp(name, "volume")) settings.volume = (float)atof(value);
-        else SYNTH_LOG("sharksynth: %s: there is no setting \"%s\"\n", path, name);
+        else SYNTH_WARN("sharksynth: %s: there is no setting \"%s\"\n", path, name);
     }
     fclose(f);
     return 1;

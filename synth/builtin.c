@@ -31,12 +31,12 @@ static int start_engine(void)
 {
     if (running) return 1;
     settings_switches(); // before the environment is read
-    if (!audioStart()) { puts("no memory or thread for the synth"); return 0; }
+    if (!audioStart()) { Console_Warn("no memory or thread for the synth"); return 0; }
     if (!settings.effects) atomic_store(&effectsEnabled, 0);
     if (settings.buffer) audioEngine.playTarget = audioEngine.leastTarget = settings_frames();
     // with a short buffer the device may only take as much at a time as the library lets it
     const int device = AudioOut_Open(RATE, audioEngine.leastTarget < 2048 ? BLOCK : 1024, pullAudioFromRing, &audioEngine.outputLatency);
-    if (!device) puts("no audio device, the synth plays for nobody");
+    if (!device) Console_Warn("no audio device, the synth plays for nobody");
     audioRun(device);
     return running = audioEngine.engineThread != NULL;
 }
@@ -78,13 +78,16 @@ static int use_list(const Font* list, int count, int wanted)
     for (int i = 0; i < numFonts; i++) free(fonts[i].path);
     memcpy(fonts, next, (size_t)n * sizeof(Font));
     numFonts = n;
-    if (n) puts("\nsoundfonts, the first one that has an instrument plays it:");
-    for (int i = 0; i < n; i++)
+    if (!n) return 1;
+    char text[4096];
+    size_t size = (size_t)snprintf(text, sizeof(text), "soundfonts, the first one that has an instrument plays it:");
+    for (int i = 0; i < n && size < sizeof(text); i++)
     {
         const char *slash = strrchr(fonts[i].path, '/'), *back = strrchr(fonts[i].path, '\\');
         if (back > slash) slash = back;
-        printf("   %d. %s%s\n", i + 1, slash ? slash + 1 : fonts[i].path, fonts[i].fromConfig ? " (sharksynth.conf)" : "");
+        size += (size_t)snprintf(text + size, sizeof(text) - size, "\n%d. %s%s", i + 1, slash ? slash + 1 : fonts[i].path, fonts[i].fromConfig ? C_DIM " (sharksynth.conf)" C_END : "");
     }
+    Console_NoteAs("soundfonts", "%s", text);
     return 1;
 }
 
@@ -100,10 +103,10 @@ int Synth_AddFonts(char* const* paths, int count)
     {
         if (list_find(list, added, fonts[i].path) >= 0) continue; // it moves to the front
         if (n < MAX_FONTS) list[n++] = fonts[i];
-        else printf("\nmore than %d soundfonts, %s is left out\n", MAX_FONTS, fonts[i].path);
+        else Console_Warn("more than %d soundfonts, %s is left out\n", MAX_FONTS, fonts[i].path);
     }
     const int ok = added && use_list(list, n, added);
-    if (added && !ok) puts("\nnot loaded, the soundfonts stay as they were");
+    if (added && !ok) Console_Warn("not loaded, the soundfonts stay as they were");
     pthread_mutex_unlock(&fontLock);
     return ok;
 }
@@ -114,7 +117,7 @@ int Synth_RemoveFont(void)
     if (numFonts)
     {
         const int fromConfig = fonts[0].fromConfig;
-        if (!use_list(fonts + 1, numFonts - 1, 0)) puts("\nthe other soundfonts can't be loaded anymore, they stay as they were");
+        if (!use_list(fonts + 1, numFonts - 1, 0)) Console_Warn("the other soundfonts can't be loaded anymore, they stay as they were");
         else if (fromConfig) ownFonts = 1;
     }
     const int left = numFonts;
@@ -139,7 +142,7 @@ static int read_config(void) // with fontLock
     if (running)
     {
         settings_switches();
-        printf("\nstamps %s, adaptive %s\n", settings.stamps ? "on" : "off", settings.adaptive ? "on" : "off");
+        Console_NoteAs("switches", "stamps %s, adaptive %s", settings.stamps ? "on" : "off", settings.adaptive ? "on" : "off");
     }
     int other = count != settings.numFonts;
     for (int i = 0; i < count; i++)

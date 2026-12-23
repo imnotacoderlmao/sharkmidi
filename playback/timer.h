@@ -47,13 +47,16 @@ static inline double mono_time(void)
     extern double tsc_time_base, tsc_period;
     void timer_calibrate(void);
     #ifdef TIMER_IMPL
+        #ifndef TIMER_SAY
+            #define TIMER_SAY(...) printf(__VA_ARGS__)
+        #endif
         atomic_int tsc_state;
         uint64_t tsc_base;
         double tsc_time_base, tsc_period;
         void timer_calibrate(void)
         {
             if (atomic_load(&tsc_state) == 2) return;
-            printf("calibrating... will take %d milliseconds\n", TSC_CAL_MS);
+            TIMER_SAY("calibrating... will take %d milliseconds\n", TSC_CAL_MS);
             int expected = 0;
             if (!atomic_compare_exchange_strong(&tsc_state, &expected, 1))
             {
@@ -81,10 +84,10 @@ static inline double mono_time(void)
                 if (ok) { tsc_base = c0; tsc_time_base = t0; tsc_period = (t1 - t0) / (double)(c1 - c0); }
             }
             if (ok)
-                puts("your hardware does support invariant tsc thankfully");
+                TIMER_SAY("your hardware does support invariant tsc thankfully\n");
             else
             {
-                puts("hardware does not support invariant TSC. aborting");
+                fputs("hardware does not support invariant TSC. aborting\n", stderr);
                 exit(1);
             }
             atomic_store(&tsc_state, ok ? 2 : -1);

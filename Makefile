@@ -66,7 +66,7 @@ ifneq ($(USE_THREADS),true)
     CFLAGS += -DSINGLE_THREADED
 endif
 
-SRC_DIRS := . parse playback synth third_party
+SRC_DIRS := . misc parse playback synth third_party
 SRCS     := $(foreach dir,$(SRC_DIRS),$(wildcard $(dir)/*.c))
 
 ifeq ($(IS_HEADLESS),false)

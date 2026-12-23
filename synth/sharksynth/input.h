@@ -11,6 +11,9 @@
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
+#ifndef SYNTH_LIVE
+    #include "../../misc/console.h"
+#endif
 
 #define FEED_EVENTS (1u << 21)      // room for controller events, a power of two (12 bytes each, only touched when used)
 
@@ -120,8 +123,12 @@ static struct
 static void feed_check(int ok)
 {
     if (ok) return;
+#ifdef SYNTH_LIVE
     fprintf(stderr, "out of memory for the notes of the synth\n");
     exit(1);
+#else
+    Console_Fatal("out of memory for the notes of the synth");
+#endif
 }
 
 static void feed_event(float sec, int type, int channel, int cc, int value)

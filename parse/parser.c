@@ -1,6 +1,7 @@
 #include "parser.h"
 #include "midistorage.h"
 #include "parallel.h"
+#include "../misc/console.h"
 #include "../misc/typed-array.h"
 #include "../misc/util.h"
 #include "../playback/timer.h"
@@ -83,14 +84,13 @@ typedef struct
     BendEvent_arr bends;
     SysExEvent_arr sysexs;
     int64_t toldBytes, toldNotes;    // what read_progress knows of already
+    uint8_t status;                  // of the last event
 } TrackScan;
 #define SCAN_PAD 16 // spare bytes after ev, the copy reads past the end
 
 static void need_memory(int ok, const char* what)
 {
-    if (ok) return;
-    fprintf(stderr, "out of memory for %s\n", what);
-    exit(1);
+    if (!ok) Console_Fatal("out of memory for %s", what);
 }
 
 static const char* getfilename(const char* filedir) {
@@ -123,8 +123,9 @@ static void retire_filename(void)
     owned_filename = NULL;
 }
 
-// also shows it in place of the name. the window reads that without a lock, so the next text goes into another buffer. not from two threads at once
-static void updatestatsandprint(const char* fmt, ...)
+// how the loading goes: in the line at the bottom of the terminal, and in the window in place of the name. the window reads that without a lock, so the next text
+// goes into another buffer. not from two threads at once
+static void loading_says(const char* fmt, ...)
 {
     static char texts[4][512];
     static int last;
@@ -135,8 +136,7 @@ static void updatestatsandprint(const char* fmt, ...)
     vsnprintf(temp, sizeof(temp), fmt, args);
     va_end(args);
 
-    fputs(temp, stdout);
-    fflush(stdout);
+    Console_Status("%s", temp);
 
     last = (last + 1) % 4;
     char *src = temp, *dst = texts[last];
@@ -149,6 +149,13 @@ static void updatestatsandprint(const char* fmt, ...)
     *dst = '\0';
 
     __atomic_store_n(&filename, texts[last], __ATOMIC_RELEASE);
+}
+
+static void loading_failed(const char* why)
+{
+    loading_says("%s", why);
+    Console_Status("%s", "");
+    Console_Warn("%s", why);
 }
 
 // ---- reading the file ------------------------------------------------------------------------------------------
@@ -225,7 +232,7 @@ static int InitMMF(const char* filepath)
     LARGE_INTEGER fileSize;
     if (filehandle == INVALID_HANDLE_VALUE || !GetFileSizeEx(filehandle, &fileSize) || fileSize.QuadPart == 0)
     {
-        updatestatsandprint("error getting file properties, does the file even exist?");
+        loading_failed("error getting file properties, does the file even exist?");
         if (filehandle != INVALID_HANDLE_VALUE)
             CloseHandle(filehandle);
         return 0;
@@ -234,7 +241,7 @@ static int InitMMF(const char* filepath)
     CloseHandle(filehandle);
     if (!mapfilehandle)
     {
-        updatestatsandprint("error creating file mapping");
+        loading_failed("error creating file mapping");
         return 0;
     }
     fileLen = fileSize.QuadPart;
@@ -243,11 +250,11 @@ static int InitMMF(const char* filepath)
     CloseHandle(mapfilehandle);
     if (!filePtr)
     {
-        updatestatsandprint("error mapping file view");
+        loading_failed("error mapping file view");
         return 0;
     }
     io_lead_init();
-    printf("successfully initiated memory mapped file with %llu bytes in size\n", (unsigned long long)fileLen);
+    Console_Note("successfully initiated memory mapped file with %llu bytes in size\n", (unsigned long long)fileLen);
     return 1;
 }
 #else
@@ -268,7 +275,7 @@ static int InitMMF(const char* filepath)
     int filedesc = open(filepath, O_RDONLY);
     if (filedesc == -1 || fstat(filedesc, &filestat) == -1 || filestat.st_size == 0)
     {
-        updatestatsandprint("error getting filesize, does the file even exist?\n");
+        loading_failed("error getting filesize, does the file even exist?");
         if (filedesc != -1)
             close(filedesc);
         return 0;
@@ -280,11 +287,11 @@ static int InitMMF(const char* filepath)
     if (filePtr == MAP_FAILED)
     {
         filePtr = NULL;
-        updatestatsandprint("mmap failed\n");
+        loading_failed("mmap failed");
         return 0;
     }
     io_lead_init();
-    printf("successfully initiated memory mapped file with %llu bytes in size\n", (unsigned long long)fileLen);
+    Console_Note("successfully initiated memory mapped file with %llu bytes in size\n", (unsigned long long)fileLen);
     return 1;
 }
 #endif
@@ -310,7 +317,7 @@ static int64_t __attribute__((noinline)) varlen_decode_slow(int64_t* len, uint8_
     {
         b = *(*trackPtr)++;
         val = (val << 7) | (b & 0x7F);
-        printf("wtf is wrong with your varlen, its showing length being %s\n", AddCommas(val));
+        Console_Warn("wtf is wrong with your varlen, its showing length being %s\n", AddCommas(val));
     }
     return (*len = val);
 }
@@ -339,7 +346,7 @@ static int SearchText(char* text)
             return 0;
         if (filePtr[filePos++] != text[i])
         {
-            printf("issue searching for %s\n", text);
+            Console_Warn("issue searching for %s\n", text);
             return 0;
         }
     }
@@ -355,13 +362,13 @@ static void VerifyHeader()
         filePos += 2;
         ppq = ReadUInt16();
         if (fmt == 2) 
-            puts("MIDI format 2 unsupported");
+            Console_Warn("MIDI format 2 unsupported");
         if (headersize != 6) 
-            printf("Incorrect header size of %d\n", headersize);
+            Console_Warn("Incorrect header size of %d\n", headersize);
     }
     else
     {
-        puts("Header issue");
+        Console_Warn("Header issue");
     }
 }
 
@@ -522,17 +529,38 @@ static int32_t readTracks;
 static double progressTime; // of the last one, under the lock
 static pthread_mutex_t progressLock = PTHREAD_MUTEX_INITIALIZER;
 
-static void print_progress(void) // with the lock, so that it never goes back
+// the bar: which parts of the file have been read, in the color their track will have
+#define BAR_PIECES 1024
+static uint16_t barPieces[BAR_PIECES];
+static void bar_add(int64_t from, int64_t to, int color)
 {
-    updatestatsandprint("%s tracks read, at %s / %s MB, %s notes\r", AddCommas(__atomic_load_n(&readTracks, __ATOMIC_RELAXED)), AddCommas(__atomic_load_n(&readBytes, __ATOMIC_RELAXED) >> 20),
-                        AddCommas((int64_t)(fileLen >> 20)), AddCommas(__atomic_load_n(&readNotes, __ATOMIC_RELAXED)));
+    for (int64_t i = from * BAR_PIECES / (int64_t)fileLen; i < BAR_PIECES && i * (int64_t)fileLen < to * BAR_PIECES; i++)
+        __atomic_store_n(&barPieces[i], (uint16_t)(color + 1), __ATOMIC_RELAXED);
 }
 
-// bytes and notes: of the track, up to now
-static void __attribute__((noinline)) read_progress(TrackScan* ts, int64_t bytes, int64_t notes, int done)
+static void new_palette(void)
+{
+    for (int i = 0; i < 256; i++)
+    {
+        const uint32_t c = (uint32_t)(rand() % (0x1000000 - 0x808080) + 0x808080);
+        trackPalette[i][0] = (c >> 16) & 0xFF;
+        trackPalette[i][1] = (c >> 8) & 0xFF;
+        trackPalette[i][2] = c & 0xFF;
+    }
+}
+
+static void print_progress(void) // with the lock, so that it never goes back
+{
+    loading_says("%s tracks read, at %s / %s MB, %s notes", AddCommas(__atomic_load_n(&readTracks, __ATOMIC_RELAXED)), AddCommas(__atomic_load_n(&readBytes, __ATOMIC_RELAXED) >> 20),
+                 AddCommas((int64_t)(fileLen >> 20)), AddCommas(__atomic_load_n(&readNotes, __ATOMIC_RELAXED)));
+}
+
+// bytes and notes: of the track, up to now. it starts at `start` in the file. status: of its last event
+static void __attribute__((noinline)) read_progress(TrackScan* ts, uint32_t track, int64_t start, uint32_t status, int64_t bytes, int64_t notes, int done)
 {
     const int64_t more = bytes - ts->toldBytes;
     if (more < PROGRESS_BYTES && !done) return;
+    bar_add(start + ts->toldBytes, start + bytes, (int)((trackcolors ? (track & 15) << 4 : 0) | (status & 15)));
     __atomic_fetch_add(&readNotes, notes - ts->toldNotes, __ATOMIC_RELAXED);
     __atomic_fetch_add(&readTracks, done, __ATOMIC_RELAXED);
     const int64_t before = __atomic_fetch_add(&readBytes, more, __ATOMIC_RELAXED);
@@ -596,7 +624,7 @@ static NOIPA void ScanTrack(const uint8_t* p, const uint8_t* trackEnd, TrackScan
         {
             segEnd = trackEnd - p > SCAN_SEG ? p + SCAN_SEG : trackEnd;
             io_want(thread, p - filePtr, segEnd - filePtr);
-            read_progress(ts, p - trackStart, notes, 0);
+            read_progress(ts, trk, trackStart - filePtr, prevEvent, p - trackStart, notes, 0);
             ts->groupBytes = n;
             scan_reserve(ts, pos, segEnd - p);
             out = ts->ev;
@@ -710,7 +738,7 @@ static NOIPA void ScanTrack(const uint8_t* p, const uint8_t* trackEnd, TrackScan
             else if (type == 0x58 && len >= 2) // numerator, power of two denominator
             {
                 if (p[1] > 8 || p[0] == 0)
-                    printf("\nokay i might be hallucinating but why the FUCK does your midi have a timesig like %d / 2^%d ???? im not adding this ????\n", p[0], p[1]);
+                    Console_Warn("okay i might be hallucinating but why the FUCK does your midi have a timesig like %d / 2^%d ???? im not adding this ????\n", p[0], p[1]);
                 else
                     TimeSigEvent_arr_push(&ts->timesigs, (TimeSigEvent){abs, 0, 0, p[0], p[1]});
             }
@@ -718,6 +746,7 @@ static NOIPA void ScanTrack(const uint8_t* p, const uint8_t* trackEnd, TrackScan
         }
     }
     ts->endtick = abs;
+    ts->status = prevEvent;
     if (pos > 0) GROUP_STEP(pos != gstart);
     ts->groupBytes = n;
     ts->groupCount = count;
@@ -793,7 +822,7 @@ static void printparsestatistics(void)
         snprintf(sigs, sizeof(sigs), "4/4");
 
     uint64_t trackRLEBytes = trackGroups.data ? (uint64_t)trackGroups.bytes + (uint64_t)((trackGroups.count + TG_ANCHOR - 1) / TG_ANCHOR) * sizeof(TrackAnchor) : 0;
-    printf(parsestatistics, filename, 
+    Console_Block(parsestatistics, filename, 
         AddCommas(fileLen), counttime, AddCommas((totalnotes / counttime)), mergetime, AddCommas((totalnotes / mergetime)),
         AddCommas(ppq), AddCommas(maxTick), AddCommas(activetickcount), AddCommas(trackAmount),
         AddCommas(eventcount), AddCommas(totalnotes), AddCommas(temposInFile), sigs, AddCommas(sysexCount - 1),
@@ -1372,7 +1401,7 @@ static void read_tracks(void* ctx, int thread, int threads)
         if (i < 0) break;
         TrackScan* ts = &w->scans[i];
         ScanTrack(filePtr + track.start, filePtr + track.start + track.length, ts, (uint32_t)i, thread);
-        read_progress(ts, (int64_t)track.length + 8, ts->notes, 1); // 8: its header
+        read_progress(ts, (uint32_t)i, track.start - 8, ts->status, (int64_t)track.length + 8, ts->notes, 1); // 8: its header
         pthread_mutex_lock(&sums);
         eventcount += ts->events;
         bytecount += ts->bytes;
@@ -1386,13 +1415,13 @@ int LoadMIDI(const char* filepath)
 {
     UnloadMIDI();
     trackAmount = 0, totalnotes = 0, eventcount = 0, bytecount = 0, playednotes = 0, maxTick = 0;
-    updatestatsandprint("initiating memory mapped file\n");
+    loading_says("initiating memory mapped file");
     
     if (!InitMMF(filepath)) 
         return midiloaded;
         
     VerifyHeader();
-    updatestatsandprint("reading events\n");
+    loading_says("reading events");
 
     // how many tracks there are is only known at the end of the file, and looking ahead would be a seek per track. the tables
     // are of the most there can be, memory that is never touched is never used
@@ -1407,6 +1436,9 @@ int LoadMIDI(const char* filepath)
     readBytes = (int64_t)filePos; // the header of the file
     readNotes = readTracks = 0;
     progressTime = 0.0;
+    new_palette();
+    memset(barPieces, 0, sizeof(barPieces));
+    Console_Bar(barPieces, BAR_PIECES, trackPalette);
     parallel_run(io_threads, read_tracks, &work);
     print_progress(); // all of it
     free(io_pos);
@@ -1447,18 +1479,18 @@ int LoadMIDI(const char* filepath)
 #ifdef ZSTD_EVENTS
     Events_Begin((int64_t)bytecount); // compresses what is finished as the parse goes, the raw stream is never whole in memory
 #endif
-    updatestatsandprint("\nmerging the tracks\n");
+    loading_says("merging the tracks");
     keepIndex = trackcolors;
     start = get_time();
     merge_tracks(scans, trackAmount);
     free(scans);
     mergetime = get_time() - start;
 #ifdef ZSTD_EVENTS
-    updatestatsandprint("\ncompressing events\n");
+    loading_says("compressing events");
     if (!Events_End())
-        puts("the events stay raw"); // Events_Begin had no memory for the block table, ev_base reads the raw stream then
+        Console_Note("the events stay raw"); // Events_Begin had no memory for the block table, ev_base reads the raw stream then
 #endif
-    updatestatsandprint("\nfinalizing events and sorting metadata\n");
+    loading_says("finalizing events and sorting metadata");
     noteAnchor = calloc((size_t)(activetickcount >> NOTE_ANCHOR_SHIFT) + 1, sizeof(uint64_t));
     need_memory(noteAnchor != NULL, "the note counts");
     Notes_BuildAnchors();
@@ -1482,6 +1514,8 @@ int LoadMIDI(const char* filepath)
     retire_filename();
     owned_filename = (char*)getfilename(filepath);
     filename = owned_filename;
+    Console_Bar(NULL, 0, NULL);
+    Console_Status("%s", "");
     printparsestatistics();
     return midiloaded;
 }
@@ -1520,5 +1554,5 @@ void UnloadMIDI(void)
     timesigCount = 0;
     eventArr = NULL;
     noteAnchor = NULL;
-    puts("successfully freed midi");
+    Console_Note("successfully freed midi");
 }

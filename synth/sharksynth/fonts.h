@@ -50,7 +50,7 @@ static void* font_read_file(const char* path, size_t* size) // with a zero after
 static tsf* sf2_load(const char* path)
 {
     FILE* f = font_open(path);
-    if (!f) { SYNTH_LOG("can't open %s\n", path); return NULL; }
+    if (!f) { SYNTH_WARN("can't open %s\n", path); return NULL; }
     unsigned char head[32];
     if (fread(head, 1, sizeof(head), f) == sizeof(head) && !memcmp(head + 20, "INFOifil", 8))
     {
@@ -58,7 +58,7 @@ static tsf* sf2_load(const char* path)
         unsigned char version[2];
         if (fread(version, 1, 2, f) == 2 && version[0] >= 3)
         {
-            SYNTH_LOG("%s has compressed samples (sf3), only sf2 is supported\n", path);
+            SYNTH_WARN("%s has compressed samples (sf3), only sf2 is supported\n", path);
             fclose(f);
             return NULL;
         }
@@ -67,7 +67,7 @@ static tsf* sf2_load(const char* path)
     struct tsf_stream stream = { f, (int (*)(void*, void*, unsigned int))&tsf_stream_stdio_read, (int (*)(void*, unsigned int))&tsf_stream_stdio_skip };
     tsf* font = tsf_load(&stream);
     fclose(f);
-    if (!font) SYNTH_LOG("%s is not a soundfont\n", path);
+    if (!font) SYNTH_WARN("%s is not a soundfont\n", path);
     return font;
 }
 

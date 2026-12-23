@@ -4,11 +4,17 @@
 #include <stdint.h>
 // sound out and sound files, both by miniaudio
 
+// SYNTH_WARN: something is wrong, SYNTH_STEP: how the loading goes, the next one takes its place.
 // the library must not write into the output of the program that uses it
 #ifdef SYNTH_LIVE
     #define SYNTH_LOG(...) fprintf(stderr, __VA_ARGS__)
+    #define SYNTH_WARN SYNTH_LOG
+    #define SYNTH_STEP SYNTH_LOG
 #else
-    #define SYNTH_LOG(...) printf(__VA_ARGS__)
+    #include "../misc/console.h"
+    #define SYNTH_LOG(...) Console_Note(__VA_ARGS__)
+    #define SYNTH_WARN(...) Console_Warn(__VA_ARGS__)
+    #define SYNTH_STEP(...) Console_NoteAs("loading a soundfont", __VA_ARGS__)
 #endif
 
 // stereo floats. period: frames the device asks for at a time, it may take others. pull is called on the device's thread. latency: seconds from the call until its first sample is heard, about. 0 when there is no device

@@ -23,7 +23,7 @@ static tsf* fonts_load(char* const* paths, int count, uint8_t* loaded)
     tsf* font = NULL;
     for (int i = 0; i < count; i++)
     {
-        SYNTH_LOG("\nloading %s\n", paths[i]);
+        SYNTH_STEP("\nloading %s\n", paths[i]);
         const double start = get_time();
         tsf* next = strcasecmp(extension(paths[i]), ".sfz") ? sf2_load(paths[i]) : sfz_load(paths[i]);
         if (!next) continue;
@@ -31,9 +31,9 @@ static tsf* fonts_load(char* const* paths, int count, uint8_t* loaded)
         int used = all;
         if (!font) font = next;
         else used = font_add(font, next);
-        if (used < 0) { SYNTH_LOG("out of memory for this one\n"); continue; }
+        if (used < 0) { SYNTH_WARN("out of memory for this one\n"); continue; }
         if (loaded) loaded[i] = 1;
-        SYNTH_LOG("%d of its %d instruments are used, took %.2f s\n", used, all, get_time() - start);
+        SYNTH_STEP("%s: %d of its %d instruments are used, took %.2f s\n", paths[i], used, all, get_time() - start);
     }
     if (font) tsf_set_output(font, TSF_STEREO_INTERLEAVED, RATE, FONT_GAIN_DB);
     return font;

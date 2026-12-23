@@ -2,6 +2,7 @@
 #include <stdlib.h>
 #include <stdint.h>
 #include "KDMAPI.h"
+#include "../misc/console.h"
 
 LIB_HANDLE KDMAPI_libHandle;
 KDM_INIT KDMAPI_InitializeKDMAPIStream;
@@ -18,7 +19,7 @@ int hasvoice = 0;
 #define REQUIRE_SYM(var, type, name)                                      \
     if (((var) = (type)GET_FUNC(KDMAPI_libHandle, name)) == NULL)         \
     {                                                                     \
-        puts("[KDMAPI] GetProcAddress failed for " name ". exiting");     \
+        Console_Warn("[KDMAPI] GetProcAddress failed for " name ". exiting"); \
         goto fail;                                                        \
     }
 
@@ -34,7 +35,7 @@ int KDMAPI_Setup(void)
 #endif
     if (!KDMAPI_libHandle)
     {
-        puts("KDMAPI Load failed!");
+        Console_Warn("KDMAPI Load failed!");
         return 0;
     }
 
@@ -49,10 +50,10 @@ int KDMAPI_Setup(void)
     // optional
     if ((KDMAPI_GetVoiceCount = (KDM_DEBUG)GET_FUNC(KDMAPI_libHandle, "GetVoiceCount")) != NULL)
     {
-        puts("this omnimidi has voicecount enabled! outputting in playback stats");
+        Console_Note("this omnimidi has voicecount enabled! outputting in playback stats");
         hasvoice = 1;
     }
-    puts("KDMAPI loaded!");
+    Console_Note("KDMAPI loaded!");
     return 1;
 
 fail:

@@ -1,6 +1,7 @@
 #include "../parse/midistorage.h"
 #include "../parse/parser.h"
 #include "../misc/util.h"
+#include "../misc/console.h"
 #include "timer.h"
 #include "../synth/sound.h"
 #include "../synth/builtin.h"
@@ -210,14 +211,24 @@ void update_playback_stats(double sdt)
     
     notespersec = rolling_avg_update(&mnps_avg, (double)delta_notes / sdt, sdt);
 
-    printf("tick: %s / %s | notes: %s / %s (%s/s) | bpm: %.2lf | midi thread: %10s fps",
+    #define SEP C_DIM " | " C_END
+    char synth[192] = "";
+    if (Synth_Active()) // the playback thread only follows it, once a millisecond: how fast that is says nothing
+    {
+        const float load = Synth_Load();
+        const int stamped = Synth_Stamped(), real = MAX(Synth_Voices() - stamped, 0);
+        char kinds[80] = "voices";
+        if (stamped) snprintf(kinds, sizeof(kinds), "\"voices\" (%s real, %s stamped)", AddCommas(real), AddCommas(stamped));
+        snprintf(synth, sizeof(synth), SEP "%s %s" SEP "%s%.1f%%" C_END " load", AddCommas(real + stamped), kinds, load < 50.0f ? C_GREEN : load < 80.0f ? C_YELLOW : C_RED, load);
+    }
+    else
+    {
+        const int size = snprintf(synth, sizeof(synth), SEP "midi thread: %10s fps", AddCommas(1 / delta));
+        if (voicefetching) snprintf(synth + size, sizeof(synth) - (size_t)size, SEP "%s voices", AddCommas(KDMAPI_GetVoiceCount()));
+    }
+    Console_Status("%stick: %s / %s" SEP "notes: %s / %s (" C_CYAN "%s/s" C_END ")\nbpm: %.2lf%s", paused ? C_YELLOW "paused" C_END SEP : "",
         AddCommas(current_clock), AddCommas(maxTick), AddCommas(playednotes), AddCommas(totalnotes),
-        AddCommas(notespersec), bpm, AddCommas(1 / delta));
-    if (Synth_Active())
-        printf(" | %s %s, %.1f%% load", AddCommas(Synth_Voices()), Synth_Stamped() ? "\"voices\"" : "voices", Synth_Load());
-    else if (voicefetching)
-        printf(" | %s voices", AddCommas(KDMAPI_GetVoiceCount()));
-    fputs("    \r", stdout);
+        AddCommas(notespersec), bpm, synth);
 }
 
 #ifdef DEDICATED_STATS_THREAD
@@ -256,11 +267,11 @@ void SubmitSysEx(SysExEvent sysex)
                 os_sleep_ms(1);
         }
         if (prepare != 0 || send != 0 || unprepare != 0)
-            printf("sysex prepare,send,unprepare returned (%d,%d,%d)\n", prepare, send, unprepare);
+            Console_Warn("sysex prepare,send,unprepare returned (%d,%d,%d)\n", prepare, send, unprepare);
     #else
         uint32_t send = KDMAPI_SendDirectLongData(sysex.message, sysex.size);
         if (send != 0)
-            printf("sysex send returned (%d)\n", send);
+            Console_Warn("sysex send returned (%d)\n", send);
     #endif
 }
 
@@ -437,10 +448,10 @@ void StartPlayback(int singlethread)
 {
     if (!midiloaded)
     {
-        puts("no midi loaded!!!!!!!");
+        Console_Warn("no midi loaded!!!!!!!");
         return;
     }
-    if (!issynthinitiated && !Synth_Active()) { puts("no synth initiated!!!!!!!"); return; }
+    if (!issynthinitiated && !Synth_Active()) { Console_Warn("no synth initiated!!!!!!!"); return; }
     if (atomic_exchange(&playback_running, 1))
         return;
     stopping = 0, playednotes = 0, playednotes2 = 0;
@@ -461,7 +472,8 @@ void StartPlayback(int singlethread)
     uint8_t rolandreset[] = {0xF0, 0x41, 0x10, 0x42, 0x12, 0x40, 0x00, 0x7F, 0x00, 0x41, 0xF7};
     SubmitSysEx((SysExEvent){0, 11, rolandreset});    
     notespersec = 0, playednotes = 0, playednotes2 = 0;
-    puts("\nPlayback finished...");
+    Console_Status("%s", "");
+    Console_Note("Playback finished...");
     rolling_avg_clear(&mnps_avg);
     atomic_store(&playback_running, 0);
 }
