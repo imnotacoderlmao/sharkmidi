@@ -32,7 +32,7 @@ int main(int argc, char* argv[])
     "with soundfonts (.sf2, .sfz) the builtin synth plays instead of KDMAPI. of several the first one that has an instrument plays it\n"
     "they can also be in sharksynth.conf, see the readme\n"
     #ifdef NOT_HEADLESS
-    "you can also drag and drop them to the window like midis\n"
+    "you can also drag and drop them to the window like midis, that adds them in front of the others\n"
     #endif
 #endif
     "controls are:\n"   
@@ -51,7 +51,7 @@ int main(int argc, char* argv[])
     "   v = toggle fps cap\n"
     "   q = reinitialize synth\n"
     #ifdef BUILTIN_SYNTH
-    "   f = unload soundfonts\n"
+    "   f = unload the soundfont that was added last\n"
     "   [ ] = less/more voices per key (soundfonts only)\n"
     #endif
     "   p = pitchbend visualization\n"

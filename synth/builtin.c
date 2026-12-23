@@ -19,7 +19,7 @@
 static atomic_int active;
 static int running;                                     // the engine is
 static pthread_mutex_t fontLock = PTHREAD_MUTEX_INITIALIZER; // one drop at a time, and the settings
-static int ownFonts;                                    // the fonts are not up to sharksynth.conf anymore: others were dropped, or they were unloaded
+static int ownFonts;                                    // the ones in sharksynth.conf are not wanted: others were given at the start, or one of them was unloaded
 static atomic_uint plays;
 
 int Synth_IsFont(const char* path)
@@ -41,37 +41,88 @@ static int start_engine(void)
     return running = audioEngine.engineThread != NULL;
 }
 
-static int load_fonts(char* const* paths, int count) // with fontLock
+// ---- the list of fonts. the first one that has an instrument plays it, so new ones go to the front ----
+// one that is loaded has lost the instruments that others play before it, so they are all loaded again when the list changes
+typedef struct { char* path; int fromConfig; } Font;
+static Font fonts[MAX_FONTS];
+static atomic_int numFonts;
+
+static int list_find(const Font* list, int count, const char* path)
 {
-    tsf* font = fonts_load(paths, count);
-    if (!font) return 0;
-    if (!start_engine()) { tsf_close(font); return 0; }
-    postAudioCommand((AudioCommand){ .type = AUDIO_CMD_SF, .ptr = font }, 1);
-    atomic_store(&active, 1);
+    for (int i = 0; i < count; i++)
+        if (!strcmp(list[i].path, path)) return i;
+    return -1;
+}
+
+// with fontLock. makes `list` the one that plays, without what can't be loaded. when that is all of it, or all of the first `wanted`, nothing changes. the
+// paths are copied. returns whether it plays
+static int use_list(const Font* list, int count, int wanted)
+{
+    Font next[MAX_FONTS];
+    int n = 0;
+    if (count)
+    {
+        char* paths[MAX_FONTS];
+        uint8_t loaded[MAX_FONTS] = {0};
+        for (int i = 0; i < count; i++) paths[i] = list[i].path;
+        tsf* font = fonts_load(paths, count, loaded);
+        int ok = font != NULL && !wanted;
+        for (int i = 0; i < wanted; i++) ok = ok || loaded[i];
+        if (!ok || !start_engine()) { if (font) tsf_close(font); return 0; }
+        for (int i = 0; i < count; i++)
+            if (loaded[i] && (next[n].path = strdup(paths[i]))) next[n++].fromConfig = list[i].fromConfig;
+        postAudioCommand((AudioCommand){ .type = AUDIO_CMD_SF, .ptr = font }, 1);
+        atomic_store(&active, 1);
+    }
+    else if (atomic_exchange(&active, 0)) postAudioCommand((AudioCommand){ .type = AUDIO_CMD_SF, .ptr = NULL }, 1);
+    for (int i = 0; i < numFonts; i++) free(fonts[i].path);
+    memcpy(fonts, next, (size_t)n * sizeof(Font));
+    numFonts = n;
+    if (n) puts("\nsoundfonts, the first one that has an instrument plays it:");
+    for (int i = 0; i < n; i++)
+    {
+        const char *slash = strrchr(fonts[i].path, '/'), *back = strrchr(fonts[i].path, '\\');
+        if (back > slash) slash = back;
+        printf("   %d. %s%s\n", i + 1, slash ? slash + 1 : fonts[i].path, fonts[i].fromConfig ? " (sharksynth.conf)" : "");
+    }
     return 1;
 }
 
-static void unload_fonts(void) // with fontLock
-{
-    if (atomic_exchange(&active, 0)) postAudioCommand((AudioCommand){ .type = AUDIO_CMD_SF, .ptr = NULL }, 1);
-}
-
-int Synth_LoadFonts(char* const* paths, int count)
+int Synth_AddFonts(char* const* paths, int count)
 {
     pthread_mutex_lock(&fontLock);
-    const int ok = load_fonts(paths, count);
-    if (ok) ownFonts = 1;
+    Font list[MAX_FONTS];
+    int n = 0;
+    for (int i = count - 1; i >= 0 && n < MAX_FONTS; i--) // as if they had come one after the other
+        if (list_find(list, n, paths[i]) < 0) list[n++] = (Font){ paths[i], 0 };
+    const int added = n;
+    for (int i = 0; i < numFonts; i++)
+    {
+        if (list_find(list, added, fonts[i].path) >= 0) continue; // it moves to the front
+        if (n < MAX_FONTS) list[n++] = fonts[i];
+        else printf("\nmore than %d soundfonts, %s is left out\n", MAX_FONTS, fonts[i].path);
+    }
+    const int ok = added && use_list(list, n, added);
+    if (added && !ok) puts("\nnot loaded, the soundfonts stay as they were");
     pthread_mutex_unlock(&fontLock);
     return ok;
 }
 
-void Synth_UnloadFonts(void)
+int Synth_RemoveFont(void)
 {
     pthread_mutex_lock(&fontLock);
-    unload_fonts();
-    ownFonts = 1;
+    if (numFonts)
+    {
+        const int fromConfig = fonts[0].fromConfig;
+        if (!use_list(fonts + 1, numFonts - 1, 0)) puts("\nthe other soundfonts can't be loaded anymore, they stay as they were");
+        else if (fromConfig) ownFonts = 1;
+    }
+    const int left = numFonts;
     pthread_mutex_unlock(&fontLock);
+    return left;
 }
+
+int Synth_Fonts(void) { return numFonts; }
 
 // returns whether the fonts in there are other ones than before
 static int read_config(void) // with fontLock
@@ -102,15 +153,25 @@ static int read_config(void) // with fontLock
 static int configLoaded; // the last time the fonts in there were wanted they could be loaded
 static void load_config_fonts(void) // with fontLock
 {
-    configLoaded = settings.numFonts && load_fonts(settings.fonts, settings.numFonts);
-    if (!settings.numFonts) unload_fonts();
+    Font list[MAX_FONTS];
+    int n = 0;
+    for (int i = 0; i < numFonts; i++) // the dropped ones stay in front
+        if (!fonts[i].fromConfig) list[n++] = fonts[i];
+    const int dropped = n;
+    for (int i = 0; i < settings.numFonts && n < MAX_FONTS; i++)
+        if (list_find(list, n, settings.fonts[i]) < 0) list[n++] = (Font){ settings.fonts[i], 1 };
+    configLoaded = use_list(list, n, 0) && (n == dropped || fonts[numFonts - 1].fromConfig);
 }
 
 void Synth_Init(char* const* paths, int count)
 {
     pthread_mutex_lock(&fontLock);
     read_config();
-    ownFonts = count > 0 && load_fonts(paths, count);
+    Font list[MAX_FONTS];
+    int n = 0;
+    for (int i = 0; i < count && n < MAX_FONTS; i++)
+        if (list_find(list, n, paths[i]) < 0) list[n++] = (Font){ paths[i], 0 };
+    ownFonts = n > 0 && use_list(list, n, 0);
     if (!ownFonts) load_config_fonts();
     pthread_mutex_unlock(&fontLock);
 }
@@ -206,5 +267,6 @@ int Synth_SetLayers(int layers)
 
 int Synth_Layers(void) { return audioSettings.maxLayers; }
 int Synth_Voices(void) { return atomic_load(&audioEngine.statActiveVoices) + atomic_load(&audioEngine.statStampedNotes); }
+int Synth_Stamped(void) { return atomic_load(&audioEngine.statStampedNotes); }
 float Synth_Load(void) { return (float)atomic_load(&audioEngine.statCpuLoad) / LOAD_SCALE; }
 #endif

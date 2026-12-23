@@ -17,8 +17,8 @@ static int font_is(const char* path)
     return !strcasecmp(e, ".sf2") || !strcasecmp(e, ".sfz");
 }
 
-// for AUDIO_CMD_SF, NULL when none of them could be loaded
-static tsf* fonts_load(char* const* paths, int count)
+// for AUDIO_CMD_SF, NULL when none of them could be loaded. loaded: which ones could, may be NULL
+static tsf* fonts_load(char* const* paths, int count, uint8_t* loaded)
 {
     tsf* font = NULL;
     for (int i = 0; i < count; i++)
@@ -32,6 +32,7 @@ static tsf* fonts_load(char* const* paths, int count)
         if (!font) font = next;
         else used = font_add(font, next);
         if (used < 0) { SYNTH_LOG("out of memory for this one\n"); continue; }
+        if (loaded) loaded[i] = 1;
         SYNTH_LOG("%d of its %d instruments are used, took %.2f s\n", used, all, get_time() - start);
     }
     if (font) tsf_set_output(font, TSF_STEREO_INTERLEAVED, RATE, FONT_GAIN_DB);

@@ -132,7 +132,7 @@ static void read_font_list(const char* path)
 // ---- the engine ----
 static void use_fonts(void)
 {
-    tsf* font = fonts_load(settings.fonts, settings.numFonts);
+    tsf* font = fonts_load(settings.fonts, settings.numFonts, NULL);
     if (font || !settings.numFonts) postAudioCommand((AudioCommand){ .type = AUDIO_CMD_SF, .ptr = font }, 1);
 }
 

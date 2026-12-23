@@ -69,13 +69,48 @@ static void ensure_synth(void)
         Sound_Init(singlethread);
 }
 
-// what was dropped: the soundfonts first, together and in the order they came, then the midis
-typedef struct { playlist_t fonts, midis; } drop_t;
+// every change of the soundfonts has a thread of its own, but they are done in the order they were asked for: that decides which one plays an instrument
+static pthread_mutex_t fontLock = PTHREAD_MUTEX_INITIALIZER;
+static pthread_cond_t fontDone = PTHREAD_COND_INITIALIZER;
+static unsigned fontTurns, fontTurn; // given out by the window's thread, and the one that may go
+
+static void font_begin(unsigned turn)
+{
+    pthread_mutex_lock(&fontLock);
+    while (fontTurn != turn) pthread_cond_wait(&fontDone, &fontLock);
+    pthread_mutex_unlock(&fontLock);
+}
+
+static void font_end(void)
+{
+    pthread_mutex_lock(&fontLock);
+    fontTurn++;
+    pthread_cond_broadcast(&fontDone);
+    pthread_mutex_unlock(&fontLock);
+}
+
+static void run_remove_font(unsigned turn)
+{
+    font_begin(turn);
+    if (!quitting && Synth_Fonts())
+    {
+        if (Synth_Fonts() == 1 && !stopping && !issynthinitiated) Sound_Init(singlethread); // it goes on with that one
+        if (!Synth_RemoveFont()) puts("\nno soundfonts left, KDMAPI plays again");
+    }
+    font_end();
+}
+
+// what was dropped: the soundfonts first, then the midis
+typedef struct { playlist_t fonts, midis; unsigned turn; } drop_t;
 
 static void run_drop(drop_t* drop)
 {
     if (drop->fonts.count)
-        Synth_LoadFonts((char* const*)drop->fonts.filedirs, drop->fonts.count);
+    {
+        font_begin(drop->turn);
+        if (!quitting) Synth_AddFonts((char* const*)drop->fonts.filedirs, drop->fonts.count);
+        font_end();
+    }
     for (int i = 0; i < drop->fonts.count; i++)
         free((void*)drop->fonts.filedirs[i]);
     free(drop->fonts.filedirs);
@@ -105,6 +140,7 @@ static void run_first(const char* filepath)
 
 THREAD_FN(first_thread_entry) { run_first((const char*)arg); THREAD_DONE; }
 THREAD_FN(playback_thread_entry) { StartPlayback((int)(intptr_t)arg); THREAD_DONE; }
+THREAD_FN(remove_font_thread_entry) { run_remove_font((unsigned)(uintptr_t)arg); THREAD_DONE; }
 THREAD_FN(drop_thread_entry) { run_drop((drop_t*)arg); THREAD_DONE; }
 
 static void spawn_playback_thread(int singlethread) { spawn_thread(playback_thread_entry, (void*)(intptr_t)singlethread); }
@@ -191,12 +227,8 @@ static void key_callback(GLFWwindow* w, int key, int scancode, int action, int m
             if (Synth_Active()) Synth_Reset();
             else Sound_Init(singlethread);
         }
-        if (key == GLFW_KEY_F && Synth_Active())
-        {
-            if (!stopping && !issynthinitiated) Sound_Init(singlethread); // it goes on with that one
-            Synth_UnloadFonts();
-            puts("\nsoundfonts unloaded, KDMAPI plays again");
-        }
+        if (key == GLFW_KEY_F)
+            spawn_thread(remove_font_thread_entry, (void*)(uintptr_t)fontTurns++); // the others are loaded again, that can take a while
         if (key == GLFW_KEY_P)
             enablepitchbendvisualizations = !enablepitchbendvisualizations;
         if (key == GLFW_KEY_M)
@@ -259,6 +291,7 @@ static void drop_callback(GLFWwindow* w, int count, const char** paths)
         playlist_t* list = Synth_IsFont(paths[i])? &drop->fonts : &drop->midis; // what is no soundfont is taken for a midi
         list->filedirs[list->count++] = strdup(paths[i]);
     }
+    if (drop->fonts.count) drop->turn = fontTurns++;
     spawn_thread(drop_thread_entry, drop);
 }
 
