@@ -146,6 +146,13 @@ static void channelSetByte(int channelIdx, uint8_t *field, int val, int *flag, i
     }
 }
 
+static void channelSetWord(int channelIdx, uint16_t *field, uint16_t val, int *flag, int live) {
+    if (*field != val) {
+        *field = val;
+        channelChanged(channelIdx, flag, live);
+    }
+}
+
 static void applyRpnDataEntry(ChannelState *ch, int channelIdx, int cc, int val, int live) {
     if (cc == 6) {
         ch->dataEntry = (uint16_t)((ch->dataEntry & 0x7F) | (val << 7));
@@ -177,28 +184,22 @@ static void applyChannelCC(ChannelState *ch, int channelIdx, int cc, int val, in
         channelSetByte(channelIdx, &ch->modWheel, val, &ch->dirtyVibrato, live);
         break;
     case 7:
-        ch->volume = (uint16_t)(val << 7);
-        channelChanged(channelIdx, &ch->dirtyGain, live);
+        channelSetWord(channelIdx, &ch->volume, (uint16_t)(val << 7), &ch->dirtyGain, live);
         break;
     case 39:
-        ch->volume = (uint16_t)((ch->volume & 0x3F80) | val);
-        channelChanged(channelIdx, &ch->dirtyGain, live);
+        channelSetWord(channelIdx, &ch->volume, (uint16_t)((ch->volume & 0x3F80) | val), &ch->dirtyGain, live);
         break;
     case 11:
-        ch->expression = (uint16_t)(val << 7);
-        channelChanged(channelIdx, &ch->dirtyGain, live);
+        channelSetWord(channelIdx, &ch->expression, (uint16_t)(val << 7), &ch->dirtyGain, live);
         break;
     case 43:
-        ch->expression = (uint16_t)((ch->expression & 0x3F80) | val);
-        channelChanged(channelIdx, &ch->dirtyGain, live);
+        channelSetWord(channelIdx, &ch->expression, (uint16_t)((ch->expression & 0x3F80) | val), &ch->dirtyGain, live);
         break;
     case 10:
-        ch->pan = (uint16_t)(val == 127 ? 16383 : val << 7);
-        channelChanged(channelIdx, &ch->dirtyPan, live);
+        channelSetWord(channelIdx, &ch->pan, (uint16_t)(val == 127 ? 16383 : val << 7), &ch->dirtyPan, live);
         break;
     case 42:
-        ch->pan = (uint16_t)((ch->pan & 0x3F80) | val);
-        channelChanged(channelIdx, &ch->dirtyPan, live);
+        channelSetWord(channelIdx, &ch->pan, (uint16_t)((ch->pan & 0x3F80) | val), &ch->dirtyPan, live);
         break;
     case 91:
         channelSetByte(channelIdx, &ch->reverb, val, &ch->dirtySends, live);

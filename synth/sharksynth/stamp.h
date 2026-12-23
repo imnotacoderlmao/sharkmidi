@@ -5,13 +5,14 @@
  * so one stamp fits every note length). They are stored as spectra per slice of age: 512 samples up to 4 blocks old, 2048 up to 16 blocks, then 8192.
  * A note costs something when it starts and ends, and next to nothing in between.
  *
- * Each note is played either here or by a normal voice, from start to end. Voices play it when its kind has no big pile, when its stamp is not
- * ready yet (a background thread makes them), or when a MIDI event would change its sound before it ends (stamps cannot follow that).
+ * Each note is played either here or by a normal voice, from start to end. Voices play it while its key has room for them (they are faster until there
+ * are some hundred, see stampCrowd), when few of the key's notes would share its stamp, when that is not ready yet (background threads make them, from half
+ * of that crowd on), or when a MIDI event would change its sound before it ends (stamps cannot follow that).
  *
  * With live input (song->held) neither the end of a note nor the next change is known. So:
  *   - the note is held in every tier. What has been worked out ahead when its end comes, up to a slice, is corrected sample by sample (stampRelease),
  *     exactly as it is for known ends, only over a longer stretch.
- *   - a channel that has not changed for as long as notes last is expected to stay as it is. When it does change, its held notes go on as voices
+ *   - a channel that was not heard changing for as long as notes last is expected to stay as it is. When it does change, its held notes go on as voices
  *     (stampsToVoices), the newest ones, as many as there is room for.
  */
 #ifndef SHARKSYNTH_STAMP_H
@@ -35,9 +36,11 @@
 #define STAMP_EPS { 5e-4f, 5e-4f, 1e-3f } /* parts of a stamp's spectra quieter than this are skipped */
 #define STAMP_EPS_SCARCE 2e-3f /* ...when memory is scarce, see STAMP_ROOMY */
 #endif
-#define STAMP_SOUNDING 4000    /* sounding notes from which on stamps are used: below, voices are faster */
-#define STAMP_FROM 60.f        /* notes of a kind that have to sound at the same time for a stamp to pay */
-#define STAMP_KEEP 30.f        /* ...and for it to stay in use */
+#ifndef STAMP_PILE
+#define STAMP_PILE 256         /* notes sounding on a key from which on stamps are faster than voices. They start earlier if notes would be stolen before, see stampCrowd */
+#endif
+#define STAMP_LEAST 16         /* ...but not below this many */
+#define STAMP_BUILDERS 3       /* threads that make stamps */
 #define STAMP_MAX_SEC 4.f      /* longer notes are left to voices */
 #define STAMP_MAX_RELEASE 4.f  /* and so are sounds that ring longer after it */
 #define STAMP_MB 256           /* memory for stamps and the notes on them; beyond, notes are left to voices. SHARKSYNTH_STAMP_MB sets another limit */
@@ -169,14 +172,16 @@ static struct {
     float tail[TSF_MIX_PARTS][STAMP_N]; int tailLeft;
     StampFft fft[STAMP_TIERS];
     /* background thread */
-    SDL_Thread *builder; SDL_mutex *lock; SDL_cond *wake, *idle;
-    StampSound *queue[4096]; int numQueued, building, quit;
-    StampWorker buildWorker;
+    SDL_Thread *builders[STAMP_BUILDERS]; int numBuilders; SDL_mutex *lock; SDL_cond *wake, *idle;
+    StampSound *queue[4096]; int numQueued, building, quit; /* building: how many are in the making */
+    StampWorker buildWorkers[STAMP_BUILDERS];
     atomic_llong bytes, listBytes; long long maxBytes; atomic_int trim;
     /* coming changes of each channel */
     EventReader scan; int scanning, hasEvent, pitch[16]; MidiEvent event; double scannedSec; uint8_t cc[16][128];
     double changes[16][STAMP_CHANGES]; int changeHead[16], changeCount[16];
-    long long changedAt[16]; /* live input: when each channel last changed, sampleClock */
+    /* live input, in sampleClock */
+    long long changedAt[16];   /* when each channel last changed while it was heard, 0: never */
+    _Atomic long long playedAt[16]; /* its last note */
 } stamps;
 static atomic_int stampsEnabled = 1;
 
@@ -337,7 +342,10 @@ static void stampBuild(StampWorker *w, StampSound *s) {
                 if (bins > s->heldBins[t]) s->heldBins[t] = bins;
             }
             if (p * size < s->minSec * RATE - size / 2 - 1) continue; /* before any release */
-            for (int i = 0; i < size; i++) x[i] = released[p * size + i] * expf(-s->fade * (i / STAMP_ENV_STEP * STAMP_ENV_STEP));
+            for (int i = 0; i < size; i += STAMP_ENV_STEP) {
+                float fade = expf(-s->fade * i);
+                for (int j = i; j < i + STAMP_ENV_STEP; j++) x[j] = released[p * size + j] * fade;
+            }
             float faded = p * size > lastEnd ? expf(-s->fade * (p * size - lastEnd)) : 1.f;
             int bins = faded < STAMP_QUIET ? 0 : stampMakePart(w, t, &s->released[t][p], x, &releasedPeak, faded, s->precise, &s->bytes);
             if (bins > s->releasedBins[t]) s->releasedBins[t] = bins;
@@ -410,9 +418,8 @@ static void stampInitWorker(StampWorker *w) {
 }
 
 static int stampBuilderThread(void *arg) {
-    (void)arg;
     SDL_SetThreadPriority(SDL_THREAD_PRIORITY_LOW);
-    StampWorker *w = &stamps.buildWorker;
+    StampWorker *w = arg;
     SDL_LockMutex(stamps.lock);
     while (!stamps.quit) {
         if (stamps.numQueued == 0) {
@@ -430,12 +437,12 @@ static int stampBuilderThread(void *arg) {
         }
         StampSound *s = stamps.queue[0];
         memmove(stamps.queue, stamps.queue + 1, --stamps.numQueued * sizeof stamps.queue[0]);
-        stamps.building = 1;
+        stamps.building++;
         SDL_UnlockMutex(stamps.lock);
         stampBuild(w, s);
         atomic_store(&s->ready, 1);
         SDL_LockMutex(stamps.lock);
-        stamps.building = 0;
+        stamps.building--;
     }
     SDL_UnlockMutex(stamps.lock);
     return 0;
@@ -450,7 +457,6 @@ static void stampInit(void) {
     /* APlusMidiPlayer sets M_MMAP_THRESHOLD here. That counts for the whole process, and made loading midis 6% slower */
     stampInitTaps();
     for (int i = 0; i <= audioEngine.numWorkers; i++) stampInitWorker(&stamps.workers[i]);
-    stampInitWorker(&stamps.buildWorker);
     for (int t = 0; t < STAMP_TIERS; t++) stampFftInit(&stamps.fft[t], 2 * stampSize[t], stampAlloc);
     for (int t = 0; t < STAMP_TIERS; t++) {
         for (int part = 0; part < TSF_MIX_PARTS; part++) stamps.ring[t][part] = stampAlloc(STAMP_RING);
@@ -458,8 +464,13 @@ static void stampInit(void) {
     stamps.lock = SDL_CreateMutex();
     stamps.wake = SDL_CreateCond();
     stamps.idle = SDL_CreateCond();
-    stamps.builder = SDL_CreateThread(stampBuilderThread, "stamps", NULL);
-    stamps.available = stamps.builder != NULL;
+    for (int i = 0; i < STAMP_BUILDERS && i <= audioEngine.numWorkers / 2; i++) {
+        stampInitWorker(&stamps.buildWorkers[i]);
+        stamps.builders[i] = SDL_CreateThread(stampBuilderThread, "stamps", &stamps.buildWorkers[i]);
+        stamps.numBuilders += stamps.builders[i] != NULL;
+        if (!stamps.builders[i]) break;
+    }
+    stamps.available = stamps.numBuilders > 0;
 }
 
 /* ---------- lists of notes ---------- */
@@ -1114,11 +1125,12 @@ static void stampFree(void) {
         stampReset();
         SDL_LockMutex(stamps.lock);
         stamps.quit = 1;
-        SDL_CondSignal(stamps.wake);
+        for (int i = 0; i < stamps.numBuilders; i++) SDL_CondSignal(stamps.wake);
         SDL_UnlockMutex(stamps.lock);
-        SDL_WaitThread(stamps.builder, NULL);
-        for (int i = 0; i <= audioEngine.numWorkers + 1; i++) {
-            StampWorker *w = i <= audioEngine.numWorkers ? &stamps.workers[i] : &stamps.buildWorker;
+        for (int i = 0; i < stamps.numBuilders; i++) SDL_WaitThread(stamps.builders[i], NULL);
+        for (int i = 0; i <= audioEngine.numWorkers + STAMP_BUILDERS; i++) {
+            StampWorker *w = i <= audioEngine.numWorkers ? &stamps.workers[i] : &stamps.buildWorkers[i - audioEngine.numWorkers - 1];
+            if (!w->re) continue;
             for (int part = 0; part < TSF_MIX_PARTS; part++) alignedFree(w->ring[part]);
             for (int e = 0; e < STAMP_TIERS * 2 * TSF_MIX_PARTS; e++) alignedFree(w->spec[e / (2 * TSF_MIX_PARTS)][e / 2 % TSF_MIX_PARTS][e % 2]);
             alignedFree(w->re); alignedFree(w->im); alignedFree(w->tmpRe); alignedFree(w->tmpIm); alignedFree(w->fftIn); alignedFree(w->fftWork);
@@ -1303,8 +1315,31 @@ static StampKind *stampKindFor(StampKey *k, int key, const RegionInfo *region, c
     return kind;
 }
 
-/* How many notes for the same stamp start per block, per key, channel and length: decides whether a stamp pays */
-static struct { float rate; int block; } stampRates[128][16][16];
+/* Which notes a key has played lately, by the stamp they would share (in groups by a hash; a clash only makes a stamp look more useful than it is).
+ * Channels with the same sound share their stamps, so this does not go by channel. */
+#define STAMP_GROUPS 32
+static struct { float all, group[STAMP_GROUPS]; int block; } stampRecent[128];
+
+/* How large a part of the key's notes the stamp for this one could take, including it */
+static float stampShare(int key, uint32_t hash) {
+    int block = (int)audioEngine.blockSerial, age = block - stampRecent[key].block;
+    float *group = &stampRecent[key].group[(hash * 2654435761u) >> 27];
+    if (age) {
+        float keep = age > 0 && age < 400 ? powf(0.98f, (float)age) : 0.f; /* half after 0.4 s */
+        stampRecent[key].all *= keep;
+        for (int i = 0; i < STAMP_GROUPS; i++) stampRecent[key].group[i] *= keep;
+        stampRecent[key].block = block;
+    }
+    stampRecent[key].all += 1.f;
+    *group += 1.f;
+    return *group / stampRecent[key].all;
+}
+
+/* The number of notes on a key from which on stamps take over: shortly before voices have to be stolen, or where stamps are faster */
+static int stampCrowd(void) {
+    int crowd = audioEngine.layers * 3 / 4;
+    return crowd < STAMP_LEAST ? STAMP_LEAST : crowd > STAMP_PILE ? STAMP_PILE : crowd;
+}
 
 /* Live input: how long the notes of a key and channel are, by the last ones that ended. Only for guessing which ones are worth a stamp */
 static float stampUsualSec[128][16];
@@ -1370,7 +1405,8 @@ static int stampTakeNote(int key, int channelIdx, int velocity, float noteGain, 
     if ((!open && sec > STAMP_MAX_SEC) || advanceSamples > 1.5 || !stampFollows(ch)) return 0;
     if (sec < 1.f / RATE) sec = 1.f / RATE;
     int length = open ? 0 : (int)(sec * RATE + 0.5f);
-    if (held) sec = STAMP_MAX_SEC; /* one stamp for all */
+    float usual = stampUsualSec[key][channelIdx];
+    if (held) sec = open ? (usual > 0.f ? fminf(2.f * usual, STAMP_MAX_SEC) : 1.f) : sec; /* a note that gets longer than its stamp goes on as a voice */
 
     float release = 0.f;
     for (int i = 0; i < need; i++) {
@@ -1379,32 +1415,29 @@ static int stampTakeNote(int key, int channelIdx, int velocity, float noteGain, 
         if (ring > release) release = ring;
     }
     float reach = 0.f, releaseSec = stamps.roomy && !held ? stampReleaseLength(match[0]->region, sec, &reach) : STAMP_HOLDS;
-    int lengths = releaseSec >= 0.f ? 3 + (int)(releaseSec * 1000.f) % 13 : (sec > 0.25f) + (sec > 1.f); /* the ones that share a stamp */
-    lengths = (lengths + 5 * match[0]->regionIndex) & 15; /* and other velocities may have another sound */
-    int block = (int)audioEngine.blockSerial, age = block - stampRates[key][channelIdx][lengths].block;
-    float *rate = &stampRates[key][channelIdx][lengths].rate;
-    if (age) {
-        *rate = age > 0 && age < 100 ? *rate * powf(0.8f, (float)age) : 0.f;
-        stampRates[key][channelIdx][lengths].block = block;
-    }
-    *rate += 0.2f;
-    float usual = stampUsualSec[key][channelIdx];
-    float pile = held ? held[channelIdx << 7 | key] + *rate * 0.6f * release * RATE / BLOCK : *rate * (sec + 0.6f * release) * RATE / BLOCK;
-    if (pile < STAMP_KEEP) return 0;
+    StampKey *k = &stamps.keys[key];
+    if (held) atomic_store_explicit(&stamps.playedAt[channelIdx], audioEngine.sampleClock, memory_order_relaxed);
+    uint32_t alike = (uint32_t)match[0]->regionIndex * 31u + (uint32_t)match[0]->presetIndex * 1009u + (uint32_t)(int)(ch->pitchSemis * 64.f) * 7919u + (uint32_t)(int)(ch->panOffset * 128.f) * 263u + channelSends(ch, match[0]->region) * 97u;
+    alike += releaseSec >= 0.f ? 3u + (uint32_t)(releaseSec * 1000.f) : (uint32_t)((sec > 0.25f) + (sec > 1.f)); /* ... and the lengths that share one */
+    float share = stampShare(key, alike);
+    int crowd = stampCrowd(), sounding = audioEngine.keyRings[key].count + (k->sounding + k->numNotes) / need;
+    if (2 * sounding < crowd) return 0;
+    float pile = share * sounding;
 
     double until = end.sec + release * speed;
-    if (held && (usual > 0.75f * STAMP_MAX_SEC || audioEngine.sampleClock - stamps.changedAt[channelIdx] < (usual + release) * RATE)) return 0;
-    if (!held && (stamps.scannedSec < until || (stamps.changeCount[channelIdx] && stamps.changes[channelIdx][stamps.changeHead[channelIdx]] < until))) return 0;
+    if (held) {
+        /* what has been released can't follow a change, so a channel that was heard changing is left alone for as long as its notes last */
+        if (usual > 0.75f * STAMP_MAX_SEC || (stamps.changedAt[channelIdx] && audioEngine.sampleClock - stamps.changedAt[channelIdx] < (long long)((usual + release) * RATE))) return 0;
+    } else if (stamps.scannedSec < until || (stamps.changeCount[channelIdx] && stamps.changes[channelIdx][stamps.changeHead[channelIdx]] < until)) return 0;
 
-    StampKey *k = &stamps.keys[key];
     StampKind *kinds[MAXR];
     int ready = 1;
     for (int i = 0; i < need; i++) {
         if (i) releaseSec = stamps.roomy && !held ? stampReleaseLength(match[i]->region, sec, &reach) : STAMP_HOLDS;
-        kinds[i] = stampKindFor(k, key, match[i], ch, sec, releaseSec, reach, pile >= STAMP_FROM);
-        if (!kinds[i] || !atomic_load(&kinds[i]->sound->ready) || (pile < STAMP_FROM && !kinds[i]->live)) ready = 0;
+        kinds[i] = stampKindFor(k, key, match[i], ch, sec, releaseSec, reach, pile >= crowd / 6.f); /* made in advance */
+        if (!kinds[i] || !atomic_load(&kinds[i]->sound->ready) || pile < crowd / (kinds[i]->live ? 6.f : 3.f)) ready = 0;
     }
-    if (!ready) return 0;
+    if (!ready || sounding < crowd) return 0;
     int eighths = delaySamples * 8 - (int)(advanceSamples * 8.0 + 0.5); /* voices start on the next sample, but that far into the sound */
     if (eighths < 0) eighths = 0;
     atomic_store(&stamps.active, 1);
@@ -1432,20 +1465,37 @@ static int stampTakeNote(int key, int channelIdx, int velocity, float noteGain, 
     return 1;
 }
 
+/* Live input: a channel changes. What is set before it plays (songs often do so together with the first notes), or long after, does not count: nobody hears it change */
+static void stampChannelChanged(int ch) {
+    long long now = audioEngine.sampleClock, played = atomic_load_explicit(&stamps.playedAt[ch], memory_order_relaxed);
+    int heard = played && now - played < RATE;
+    for (int key = 0; key < 128 && !heard; key++) {
+        const KeyTrack *track = &audioEngine.song->keys[key];
+        uint32_t before = audioEngine.song->held[ch << 7 | key]; /* that includes the ones that start in this block */
+        for (uint32_t i = 0; i < track->len && before; i++) before -= noteChannel(&track->notes[i]) == ch && noteEndSec(&track->notes[i]) >= NOTE_OPEN_SEC;
+        heard = before != 0;
+    }
+    if (heard) stamps.changedAt[ch] = now ? now : 1;
+}
+
 /* Before the notes of a block: may stamps take some? */
-static void stampBeginBlock(int frames, int sounding) {
+static void stampBeginBlock(int frames) {
     if (audioEngine.song->held) {
-        int silenced = 0;
+        int silenced = 0, muted = 0, ringing = 0;
         for (int ch = 0; ch < 16; ch++) {
             const ChannelState *c = &audioEngine.channels[ch];
-            if (audioEngine.dirtyChannelMask >> ch & 1 || !stampFollows(c)) stamps.changedAt[ch] = audioEngine.sampleClock;
+            if (audioEngine.dirtyChannelMask >> ch & 1 || !stampFollows(c)) stampChannelChanged(ch);
             silenced += c->allSoundOff != 0;
+            int quiet = c->allSoundOff || c->gain <= 1e-6f;
+            muted |= quiet && audioEngine.dirtyChannelMask >> ch & 1;
+            long long played = atomic_load_explicit(&stamps.playedAt[ch], memory_order_relaxed);
+            ringing += !quiet && played && audioEngine.sampleClock - played < (long long)((STAMP_MAX_SEC + STAMP_MAX_RELEASE) * RATE);
         }
-        if (silenced == 16) stampStop(); /* a reset: what has been released is not to ring out either */
+        if (silenced == 16 || (muted && !ringing)) stampStop(); /* a reset, or all that still sounds is turned off: what has been released is not to ring out either */
         if (stamps.block > 1 << 21) stampStop(); /* six hours without a break: `start` would not fit an int some day */
     }
     int usable = stamps.available && stampsEnabled && !stamps.stopping && frames == STAMP_N && !audioEngine.soundFont->floatSamples;
-    stamps.frames = usable && sounding > STAMP_SOUNDING ? frames : 0;
+    stamps.frames = usable ? frames : 0;
     if (stamps.available) stampFreeUnused((int)(audioEngine.blockSerial & 127));
     long long used = atomic_load(&stamps.bytes) + atomic_load(&stamps.listBytes);
     stamps.full = used > stamps.maxBytes;

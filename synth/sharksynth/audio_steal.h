@@ -898,9 +898,14 @@ static void stampsToVoices(int key) {
             continue;
         }
         if (!(audioEngine.dirtyChannelMask >> c & 1) && stampFollows(ch)) {
-            n = 0; /* only the ones that are too old, if there are any */
-            for (int i = k->openHead[c]; i && now - k->open[i].start > (int)(STAMP_MAX_SEC * RATE); i = k->open[i].next) {
-                n += k->open[i].last;
+            n = 0; /* only the ones that are too old, if there are any, and those before them */
+            for (int i = k->openHead[c], note = 0; i && now - k->open[i].start > (int)(0.25f * RATE); i = k->open[i].next) { /* the shortest stamps are for 0.25 s */
+                const StampOpen *o = &k->open[i];
+                note += o->last;
+                if (now - o->start > (int)(o->kind->sound->maxSec * RATE)) {
+                    n = note + !o->last;
+                    stampNoteEnded(key, c, 2.f * (now - o->start) / RATE); /* longer stamps for the next ones */
+                }
             }
             if (!n) {
                 continue;
@@ -1140,7 +1145,7 @@ static void advanceSongBlock(int frames) {
     }
 
     if (audioEngine.soundFont && audioEngine.voicesPerKey) {
-        stampBeginBlock(frames, sounding);
+        stampBeginBlock(frames);
     }
     if (audioEngine.soundFont && audioEngine.voicesPerKey && sounding >= INGEST_PAR_VOICES && soundingKeys >= SPLIT_KEYS_BELOW) {
         for (int i = 0; i < audioEngine.numIngestKeys; i++) {
