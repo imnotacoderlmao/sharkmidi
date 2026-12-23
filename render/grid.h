@@ -20,15 +20,10 @@ static void grid_oom(void)
 
 // ---- what sounds ---------------------------------------------------------------------------------------------------------
 // per (track, channel) that plays a block of 128 keys. its number * 128 + the key is the slot of a key. bent notes (renderer.c)
-// use the blocks too, only one of the two is at work at a time
-typedef struct
-{
-    uint32_t start;     // the tick the note started. bent notes: its number
-    uint32_t held;      // note ons without a note off, times KEY_ONE (the note ends with the last of them), and below that its velocity
-} GridKey;
-#define KEY_ONE 256u
-#define KEY_SOUNDS(k) ((k).held >= KEY_ONE)
-#define KEY_VELOCITY(k) ((k).held & 0x7F)
+// use the blocks too, only one of the two is at work at a time.
+// the notes lie over each other as in Piano From Above: every note on is a note, also when the key of the channel sounds already, and it
+// is on top of all that started before it. of the same tick the later track is on top. a note off ends the newest note of its slot, so
+// the notes of a slot are a stack, and one is known by its place in it: it sounds as long as the stack has not got lower than that
 typedef struct
 {
     uint32_t channel;   // track << 4 | channel
@@ -42,65 +37,113 @@ static int64_t gkTracks;
 
 // a place in the events and all that sounds there. there is one that goes on from frame to frame, and more of them only while a big view
 // is made by several threads
-#define GRID_OPEN 256
-typedef struct { uint32_t slot, start; } GridOpen;
+#define GRID_OPEN 4096
 typedef struct
 {
-    GridKey* keys;
-    uint32_t* ended;            // only for net_events: note offs of a key that did not sound
-    uint32_t blocks, cap;       // blocks it has keys for
+    uint32_t slot, start;
+    uint32_t place;             // in the stack of the slot, from 1 << 8, and below that the velocity
+} GridOpen;
+typedef struct BackPlace BackPlace;
+typedef struct
+{
+    // per slot
+    uint32_t* held;             // notes that sound, the height of the stack
+    uint32_t* extra;            // note offs without a note: decode_parallel, backwards.h. bent notes: the number of the newest note
+    uint32_t* limit;            // go_next: how high up the next note can be, NO_LIMIT when nothing is being looked at
+    uint32_t blocks, cap;       // blocks it has slots for
     TimingCursor time;          // the next tick group
     TrackCursor group;          // the entry of the track index that is next
     EvReader reader;
     uint64_t notes;             // notes started
-    // per key the notes that started, oldest first. nothing is taken out when a note ends: an entry is good as long as its slot
-    // still has the same start and a count, and that is only looked at when a column is written
-    int32_t count[128];
+    BackPlace* back;            // backwards.h
+    uint32_t column;            // the same: numbers the columns, for extra
+    // per key the notes that started, oldest first. nothing is taken out when a note ends, that is only looked at when a column is
+    // written, or when the list is full. it may get longer (full) when there are really that many
+    int32_t count[128], full[128];
     GridOpen open[128][GRID_OPEN];
 } Decoder;
 static Decoder grid;
 
-static inline int go_alive(const Decoder* d, GridOpen o) { return d->keys[o.slot].start == o.start && KEY_SOUNDS(d->keys[o.slot]); }
+// good for the last one of the list. further down there can be ended notes this is true for, when their slot has started new ones since
+static inline int go_alive(const Decoder* d, GridOpen o) { return d->held[o.slot] >= o.place >> 8; }
+
+// the same for all of a list, when it is gone through from the newest down: every note of a slot has to be lower in the stack than the one
+// before. go_done for the same notes ends it
+#define NO_LIMIT 0xFFFFFFFFu
+static inline int go_next(Decoder* d, GridOpen o)
+{
+    const uint32_t place = o.place >> 8;
+    if (place > d->held[o.slot] || place > d->limit[o.slot]) return 0;
+    d->limit[o.slot] = place - 1;
+    return 1;
+}
+static inline void go_done(Decoder* d, GridOpen o) { d->limit[o.slot] = NO_LIMIT; }
 
 // takes the ended ones out
 static int go_clean(Decoder* d, uint32_t key)
 {
     GridOpen* l = d->open[key];
-    int n = 0;
-    for (int i = 0; i < d->count[key]; i++)
-        if (go_alive(d, l[i])) l[n++] = l[i];
-    return d->count[key] = n;
+    const int n = d->count[key];
+    int at = n;
+    for (int i = n - 1; i >= 0; i--) // go_next without a branch, which ones ended is hard to predict
+    {
+        const GridOpen o = l[i];
+        const uint32_t place = o.place >> 8, limit = d->limit[o.slot];
+        const int sounds = (place <= d->held[o.slot]) & (place <= limit);
+        d->limit[o.slot] = sounds ? place - 1 : limit;
+        l[at - 1] = o; // over one that has been looked at, or the free place when none ended so far
+        at -= sounds;
+    }
+    for (int i = at; i < n; i++) go_done(d, l[i]);
+    if (at > 0) memmove(l, l + at, (size_t)(n - at) * sizeof(GridOpen));
+    return d->count[key] = n - at;
 }
 
-// a full list: if all of them still sound the older half goes
+// n notes sound: the list is cleaned when it has twice as many, but not all the time
+static inline int go_full(int n)
+{
+    int full = 256;
+    while (full < 2 * n && full < GRID_OPEN) full *= 2;
+    return full;
+}
+
 static void __attribute__((noinline)) go_compact(Decoder* d, uint32_t key)
 {
-    const int n = go_clean(d, key), half = GRID_OPEN / 2;
-    if (n <= half) return;
-    memmove(d->open[key], d->open[key] + n - half, half * sizeof(GridOpen));
-    d->count[key] = half;
+    const int n = go_clean(d, key), most = GRID_OPEN / 2;
+    d->full[key] = go_full(n);
+    if (n <= most) return;
+    memmove(d->open[key], d->open[key] + n - most, most * sizeof(GridOpen)); // too many, the oldest go
+    d->count[key] = most;
 }
 
-static inline void go_push(Decoder* d, uint32_t key, uint32_t slot, uint32_t start)
+static inline void go_push(Decoder* d, uint32_t key, GridOpen o)
 {
-    if (UNLIKELY(d->count[key] == GRID_OPEN)) go_compact(d, key);
-    d->open[key][d->count[key]++] = (GridOpen){slot, start};
+    if (UNLIKELY(d->count[key] >= d->full[key])) go_compact(d, key);
+    d->open[key][d->count[key]++] = o;
 }
 
-// room for the keys of all blocks there are
+static uint32_t* slots_grow(uint32_t* a, uint32_t blocks)
+{
+    a = (uint32_t*)realloc(a, (size_t)blocks * 128 * sizeof(uint32_t));
+    if (!a) grid_oom();
+    return a;
+}
+
+// room for the slots of all blocks there are
 static void gk_room(Decoder* d, uint32_t blocks)
 {
     if (blocks > d->cap)
     {
         if (!d->cap) d->cap = 256;
         while (d->cap < blocks) d->cap *= 2;
-        d->keys = (GridKey*)realloc(d->keys, (size_t)d->cap * 128 * sizeof(GridKey));
-        d->ended = (uint32_t*)realloc(d->ended, (size_t)d->cap * 128 * sizeof(uint32_t));
-        if (!d->keys || !d->ended) grid_oom();
+        d->held = slots_grow(d->held, d->cap);
+        d->extra = slots_grow(d->extra, d->cap);
+        d->limit = slots_grow(d->limit, d->cap);
     }
     if (blocks <= d->blocks) return;
-    memset(d->keys + (size_t)d->blocks * 128, 0, (size_t)(blocks - d->blocks) * 128 * sizeof(GridKey));
-    memset(d->ended + (size_t)d->blocks * 128, 0, (size_t)(blocks - d->blocks) * 128 * sizeof(uint32_t));
+    memset(d->held + (size_t)d->blocks * 128, 0, (size_t)(blocks - d->blocks) * 128 * sizeof(uint32_t));
+    memset(d->limit + (size_t)d->blocks * 128, 0xFF, (size_t)(blocks - d->blocks) * 128 * sizeof(uint32_t));
+    memset(d->extra + (size_t)d->blocks * 128, 0, (size_t)(blocks - d->blocks) * 128 * sizeof(uint32_t));
     d->blocks = blocks;
 }
 
@@ -137,7 +180,7 @@ static void __attribute__((noinline)) gk_tracks(uint32_t track)
     gkTracks = n;
 }
 
-// the block of a (track, channel), made when it is not there yet. it can move d->keys
+// the block of a (track, channel), made when it is not there yet. it can move the slots
 static inline uint32_t gk_block(Decoder* d, uint32_t track, uint32_t channel)
 {
     if (UNLIKELY(track >= (uint64_t)gkTracks)) gk_tracks(track);
@@ -148,16 +191,18 @@ static inline uint32_t gk_block(Decoder* d, uint32_t track, uint32_t channel)
 // nothing sounds
 static void grid_silence(Decoder* d)
 {
-    if (d->keys) memset(d->keys, 0, (size_t)d->blocks * 128 * sizeof(GridKey));
+    if (d->held) memset(d->held, 0, (size_t)d->blocks * 128 * sizeof(uint32_t));
     memset(d->count, 0, sizeof(d->count));
 }
 
 static void decoder_free(Decoder* d)
 {
-    free(d->keys);
-    free(d->ended);
-    d->keys = NULL;
-    d->ended = NULL;
+    free(d->held);
+    free(d->extra);
+    free(d->limit);
+    free(d->back);
+    d->back = NULL;
+    d->held = d->extra = d->limit = NULL;
     d->blocks = d->cap = 0;
     memset(d->count, 0, sizeof(d->count));
 }
@@ -186,6 +231,8 @@ static void grid_forget(void)
     gkTracks = 0;
 }
 
+static inline int64_t offset_after(int64_t tick) { return Timing_OffsetAt(Timing_FindTick(tick + 1)); } // where the events after tick start
+
 // ---- the walk over the events --------------------------------------------------------------------------------------------
 static void walk_seek(Decoder* d, int64_t tick)
 {
@@ -193,21 +240,19 @@ static void walk_seek(Decoder* d, int64_t tick)
     if (trackGroups.count > 0 && d->time.idx < activetickcount) tg_seek(&d->group, &trackGroups, d->time.off);
 }
 
-// at millions of ticks per second a frame is many views after the one before, and nearly all events are between the two. they are not
-// looked at then: the decoder starts again with silence, some bytes of events before the view. a note that started before that and
-// still sounds is not seen, so a single jump (a seek) looks back further than when every frame is one
+// what sounds at a tick is not stored anywhere. a decoder that can't go on from where it is starts with silence some bytes of events
+// before the view, and only a note that started before that is not seen. at millions of ticks per second every frame is many views after
+// the one before, those look back less than a single jump (a seek), and the first view that is not a jump anymore is made again
 #ifndef JUMP_BYTES
-#define JUMP_BYTES (4 << 20)
+#define JUMP_BYTES (2 << 20)
 #define JUMP_BYTES_AGAIN (64 << 10)
 #endif
-static int walkJumps; // the frame before was all new too
+static int walkJumps; // the frames before were jumps: 1 one, 2 more
 
-// for a view that starts at tick, after all that d has seen: the tick to start again at, -1 when it is as good to just go on
-static int64_t walk_jump(const Decoder* d, int64_t tick)
+// the tick to start at to know what sounds at tick, or nearly (again)
+static int64_t walk_back(int64_t tick, int again)
 {
-    const int64_t from = Timing_OffsetAt(Timing_FindTick(tick)) - (walkJumps ? JUMP_BYTES_AGAIN : JUMP_BYTES);
-    walkJumps = 1;
-    if (d->time.off >= from) return -1;
+    const int64_t from = Timing_OffsetAt(Timing_FindTick(tick)) - (again ? JUMP_BYTES_AGAIN : JUMP_BYTES);
     int64_t lo = 0, hi = tmBlocks; // the last block that starts at or before from
     while (hi - lo > 1)
     {
@@ -218,6 +263,16 @@ static int64_t walk_jump(const Decoder* d, int64_t tick)
     Timing_Seek(&c, lo << TIMING_BLOCK_SHIFT);
     while (c.off < from) Timing_Next(&c);
     return MIN(c.tick, tick);
+}
+
+// for a view that starts after all that d has seen: the tick to start again at, -1 when it is as good to just go on. the events between
+// the two views are nearly all there are, and are not looked at then
+static int64_t walk_jump(const Decoder* d, int64_t tick)
+{
+    const int64_t from = walk_back(tick, walkJumps);
+    if (d->time.tick >= from) return -1;
+    walkJumps = walkJumps ? 2 : 1;
+    return from;
 }
 
 // gives fn the events up to and with tick upto, those of one track at one tick at a time. without a track index all are of track 0
@@ -254,12 +309,12 @@ typedef struct
     uint32_t id[2];
     uint8_t color[4];   // what the lane looks like (the last byte is spare)
     uint8_t part[2];    // how much of the colour is of each of the two, 255 is all
-    uint8_t velocity[2];
+    uint8_t spare[2];
 } GridCell;
-typedef struct { uint32_t of[2]; } GridSlots;
+typedef struct { uint32_t of[2], place[2]; } GridSlots;
 static int gcW;
 static GridCell* gcCell;        // 128 per column, what goes to the texture
-static GridSlots* gcSlot;       // the slots of the notes of every cell
+static GridSlots* gcSlot;       // the slots of the notes of every cell, and their places in them
 static int64_t* gcTick;
 static uint64_t* gcNotes;       // notes started up to the column, for the count on the screen
 static uint8_t gridPalette[256][3];
@@ -286,33 +341,38 @@ static inline int64_t cell_start(uint32_t id, int64_t from)
     return from - ((from % GRID_TICKS) - s + GRID_TICKS) % GRID_TICKS;
 }
 
-static inline void cell_note(const Decoder* d, GridCell* cell, GridSlots* slot, int i, GridOpen o, float part)
+static inline uint32_t cell_id(GridOpen o) { return ((uint32_t)gkInfo[o.slot >> 7].color << 24) | (o.start % GRID_TICKS + 1); }
+
+static inline void cell_note(GridCell* cell, GridSlots* slot, int i, GridOpen o, float part)
 {
-    cell->id[i] = ((uint32_t)gkInfo[o.slot >> 7].color << 24) | (o.start % GRID_TICKS + 1);
+    cell->id[i] = cell_id(o);
     cell->part[i] = (uint8_t)(part * 255.0f + 0.5f);
-    cell->velocity[i] = (uint8_t)KEY_VELOCITY(d->keys[o.slot]);
     slot->of[i] = o.slot;
+    slot->place[i] = o.place;
 }
 
-// a cell with transparency: the first n notes of the key over each other, the newest on top. a note lets through what its velocity leaves
-static void cell_blend(const Decoder* d, GridCell* cell, GridSlots* slot, uint32_t key, int n)
+// a cell with transparency: the notes of the key over each other, the newest on top. a note lets through what its velocity leaves
+static void cell_blend(Decoder* d, GridCell* cell, GridSlots* slot, uint32_t key, int n)
 {
     float sum[3] = {0}, through = 1.0f, best[2] = {0};
-    GridOpen note[2] = {{0, 0}, {0, 0}};
-    for (int i = n - 1; i >= 0 && through > 1.0f / 256.0f; i--)
+    GridOpen note[2] = {{0, 0, 0}, {0, 0, 0}};
+    int i = n - 1, ended = 0;
+    for (; i >= 0 && through > 1.0f / 256.0f; i--)
     {
         const GridOpen o = d->open[key][i];
-        if (!go_alive(d, o)) continue;
-        const float part = through * (float)(KEY_VELOCITY(d->keys[o.slot]) + 1) / 128.0f;
+        if (!go_next(d, o)) { ended++; continue; }
+        const float part = through * (float)((o.place & 0x7F) + 1) / 128.0f;
         const uint8_t* c = gridPalette[gkInfo[o.slot >> 7].color];
         for (int k = 0; k < 3; k++) sum[k] += part * (float)c[k];
         through -= part;
         if (part > best[0]) { best[1] = best[0]; note[1] = note[0]; best[0] = part; note[0] = o; }
         else if (part > best[1]) { best[1] = part; note[1] = o; }
     }
+    while (++i < n) go_done(d, d->open[key][i]);
+    if (ended > 16) go_clean(d, key);
     for (int k = 0; k < 3; k++) cell->color[k] = (uint8_t)(sum[k] + 0.5f);
-    for (int i = 0; i < 2; i++)
-        if (best[i] > 0.0f) cell_note(d, cell, slot, i, note[i], best[i]);
+    for (int k = 0; k < 2; k++)
+        if (best[k] > 0.0f) cell_note(cell, slot, k, note[k], best[k]);
 }
 
 static void col_write(Decoder* d, int row, int64_t tick)
@@ -328,59 +388,47 @@ static void col_write(Decoder* d, int row, int64_t tick)
         if (n == 0 || tick >= maxTick) continue;
         if (gridTransparency)
         {
-            if (n > 16) n = go_clean(d, (uint32_t)k); // all of them are looked at
             cell_blend(d, &cell[k], &slot[k], (uint32_t)k, n);
             continue;
         }
         const GridOpen o = d->open[k][n - 1];
-        cell_note(d, &cell[k], &slot[k], 0, o, 1.0f);
+        cell_note(&cell[k], &slot[k], 0, o, 1.0f);
         memcpy(cell[k].color, gridPalette[cell[k].id[0] >> 24], 3);
     }
 }
 
-// the events of one track at one tick
-static inline __attribute__((always_inline)) void grid_events(Decoder* d, const uint8_t* p, const uint8_t* end, uint32_t track, uint32_t tick)
+// the events of one track at one tick. early: what sounded before is not known, the note offs that are for that are counted
+static inline __attribute__((always_inline)) void slot_events(Decoder* d, const uint8_t* p, const uint8_t* end, uint32_t track, uint32_t tick, const int early)
 {
     while (p < end)
     {
         uint32_t st, velocity;
         p = ev_head(p, &st, &velocity);
+        if ((st & 0xE0) != 0x80) // not a note
+        {
+            do p++; while (!(*p & 0x80));
+            continue;
+        }
+        const uint32_t block = gk_block(d, track, st & 0x0F); // first: it can move them
+        uint32_t* held = d->held + (size_t)block * 128;
+        const uint8_t* first = p;
         if ((st & 0xF0) == 0x90)
         {
-            const uint32_t block = gk_block(d, track, st & 0x0F);
-            GridKey* keys = d->keys + (size_t)block * 128;
-            uint64_t started = 0;
             do {
                 const uint32_t key = *p++;
-                const uint32_t held = keys[key].held;
-                keys[key].held = held + KEY_ONE;
-#ifndef DONT_OVERLAP_REMOVE
-                if (held >= KEY_ONE) continue; // a note on of a key that sounds already is not a note
-#endif
-                started++;
-#ifdef DONT_OVERLAP_REMOVE
-                const int again = held && keys[key].start == tick; // the same note once more, it is in the list
-#else
-                const int again = 0;
-#endif
-                keys[key] = (GridKey){tick, ((held & ~0xFFu) + KEY_ONE) | velocity};
-                if (!again) go_push(d, key, block * 128 + key, tick);
+                go_push(d, key, (GridOpen){block * 128 + key, tick, ++held[key] << 8 | velocity});
             } while (!(*p & 0x80));
-            d->notes += started;
-        }
-        else if ((st & 0xF0) == 0x80)
-        {
-            const uint32_t block = gk_block(d, track, st & 0x0F); // first: it can move them
-            GridKey* keys = d->keys + (size_t)block * 128;
-            do {
-                const uint32_t key = *p++, held = keys[key].held;
-                keys[key].held = held - (held >= KEY_ONE ? KEY_ONE : 0);
-            } while (!(*p & 0x80));
+            d->notes += (uint64_t)(p - first);
         }
         else
-            do p++; while (!(*p & 0x80));
+            do {
+                const uint32_t key = *p++;
+                if (early) d->extra[block * 128 + key] += held[key] == 0;
+                held[key] -= held[key] > 0;
+            } while (!(*p & 0x80));
     }
 }
+static inline __attribute__((always_inline)) void grid_events(Decoder* d, const uint8_t* p, const uint8_t* end, uint32_t track, uint32_t tick) { slot_events(d, p, end, track, tick, 0); }
 
 // goes on with the events up to the tick of the last of the n columns from row on (gcTick says which they are) and writes them
 static void decode_columns(Decoder* d, int row, int n)
@@ -401,97 +449,69 @@ static void decode_columns(Decoder* d, int row, int n)
     }
 }
 
+#define GRID_AT(c) ((row + (c)) % gcW)
 #ifdef _OPENMP
 #include <omp.h>
 #include "../parse/parser.h"
 // ---- a big view by several threads ----------------------------------------------------------------------------------------
 // after a zoom or a seek all columns are new, and in a dense file that is millions of events. the columns are cut in parts of about as many
-// events. what sounds at the start of a part is worked out first: a quick pass finds what each part does to every key, and those are put
-// one after the other. then all parts can be decoded at once, and it is the same as if one had done it
+// events. what sounds at the start of a part is worked out first: a quick pass finds what each part starts, and how much it ends of what
+// was there before. those are put one after the other, then all parts can be decoded at once, and it is the same as if one had done it
 #ifndef GRID_PART
 #define GRID_PART (256 << 10) // bytes of events that are worth a thread
 #endif
 
-// only what the events do to the keys, when nothing sounds at first
-static inline __attribute__((always_inline)) void net_events(Decoder* d, const uint8_t* p, const uint8_t* end, uint32_t track, uint32_t tick)
+static inline __attribute__((always_inline)) void early_events(Decoder* d, const uint8_t* p, const uint8_t* end, uint32_t track, uint32_t tick) { slot_events(d, p, end, track, tick, 1); }
+
+// adds a note to a list of at most GRID_OPEN / 2, for a full one the oldest goes
+static inline int go_add(GridOpen* l, int n, GridOpen o)
 {
-    while (p < end)
+    if (n == GRID_OPEN / 2) memmove(l, l + 1, (size_t)--n * sizeof(GridOpen));
+    l[n] = o;
+    return n + 1;
+}
+
+// gives every part what sounds of a key when it starts. grid has that of the first part's end, the others what the quick pass found
+static void parts_connect(Decoder** part, int parts, uint32_t key)
+{
+    GridOpen lists[2][GRID_OPEN / 2], *now = lists[0], *next = lists[1];
+    int n = go_clean(&grid, key);
+    const int skip = MAX(0, n - GRID_OPEN / 2);
+    n -= skip;
+    memcpy(now, grid.open[key] + skip, (size_t)n * sizeof(GridOpen));
+    for (int i = 1; i < parts; i++)
     {
-        uint32_t st, velocity;
-        p = ev_head(p, &st, &velocity);
-        if ((st & 0xE0) != 0x80) // not a note
+        Decoder* d = part[i];
+        const int own = i < parts - 1 ? go_clean(d, key) : 0; // nothing comes after the last one
+        for (uint32_t slot = key; slot < gkBlocks * 128; slot += 128)
         {
-            do p++; while (!(*p & 0x80));
-            continue;
+            const uint32_t before = grid.held[slot], left = before - MIN(before, d->extra[slot]);
+            grid.held[slot] = left + d->held[slot];
+            d->held[slot] = before;
+            d->extra[slot] = left;
         }
-        const uint32_t block = gk_block(d, track, st & 0x0F);
-        GridKey* keys = d->keys + (size_t)block * 128;
-        uint32_t* ended = d->ended + (size_t)block * 128;
-        do {
-            const uint32_t key = *p++, held = keys[key].held;
-            if ((st & 0xF0) == 0x80)
-            {
-                if (held >= KEY_ONE) keys[key].held = held - KEY_ONE;
-                else ended[key]++;
-                continue;
-            }
-            keys[key].held = held + KEY_ONE;
-#ifndef DONT_OVERLAP_REMOVE
-            if (held >= KEY_ONE) continue;
-#endif
-            keys[key] = (GridKey){tick, ((held & ~0xFFu) + KEY_ONE) | velocity};
-        } while (!(*p & 0x80));
+        int m = 0;
+        for (int k = 0; k < n; k++)
+            if (now[k].place >> 8 <= d->extra[now[k].slot]) m = go_add(next, m, now[k]);
+        for (int k = 0; k < own; k++)
+        {
+            GridOpen o = d->open[key][k];
+            o.place += d->extra[o.slot] << 8;
+            m = go_add(next, m, o);
+        }
+        memcpy(d->open[key], now, (size_t)n * sizeof(GridOpen));
+        d->count[key] = n;
+        d->full[key] = go_full(n);
+        GridOpen* t = now; now = next; next = t;
+        n = m;
     }
 }
-
-// a key that was as in says, after a part that did net to it. in's notes are ended by the note offs the part had too many. when
-// those are enough the key was silent at that moment, and from there on it went as it did in the part
-static inline GridKey key_after(GridKey in, GridKey net, uint32_t ended)
-{
-    const uint32_t left = in.held / KEY_ONE > ended ? in.held - ended * KEY_ONE : 0;
-#ifdef DONT_OVERLAP_REMOVE
-    if (net.held) return (GridKey){net.start, net.held + (left & ~0xFFu)}; // the newest note counts
-    return (GridKey){in.start, left};
-#else
-    return left ? (GridKey){in.start, left + (net.held & ~0xFFu)} : net;
-#endif
-}
-
-// the lists of the notes that sound, from the keys. notes of the same tick are in the order of their tracks, as in the events
-static void open_from_keys(Decoder* d)
-{
-    memset(d->count, 0, sizeof(d->count));
-    for (uint32_t slot = 0; slot < d->blocks * 128; slot++)
-    {
-        if (!KEY_SOUNDS(d->keys[slot])) continue;
-        GridOpen* l = d->open[slot & 127];
-        int* n = &d->count[slot & 127];
-        const uint32_t start = d->keys[slot].start, channel = gkInfo[slot >> 7].channel;
-        int at = *n;
-        while (at > 0 && (l[at - 1].start > start || (l[at - 1].start == start && gkInfo[l[at - 1].slot >> 7].channel > channel))) at--;
-        if (*n == GRID_OPEN / 2) // the oldest goes
-        {
-            if (at == 0) continue;
-            at--;
-            memmove(l, l + 1, (size_t)at * sizeof(GridOpen));
-        }
-        else
-        {
-            memmove(l + at + 1, l + at, (size_t)(*n - at) * sizeof(GridOpen));
-            ++*n;
-        }
-        l[at] = (GridOpen){slot, start};
-    }
-}
-
-static inline int64_t offset_after(int64_t tick) { return Timing_OffsetAt(Timing_FindTick(tick + 1)); }
-#define GRID_AT(c) ((row + (c)) % gcW)
 
 static int decode_parallel(int row, int n)
 {
     const int64_t from = grid.time.off, bytes = offset_after(gcTick[GRID_AT(n - 1)]) - from;
     int parts = (int)MIN(MIN(omp_get_max_threads(), GRID_THREADS), bytes / GRID_PART);
-    if (parts < 3 || gkBlocks > 4096) return 0; // every thread has all the keys
+    if (parts < 3 || gkBlocks > 4096) return 0; // every thread has all the slots
     int first[GRID_THREADS + 1] = {0};
     first[parts] = n;
     for (int i = 1; i < parts; i++)
@@ -519,29 +539,18 @@ static int decode_parallel(int row, int n)
     {
         Decoder* d = part[i];
         if (i == 0) { decode_columns(d, row, first[1]); continue; } // what sounds is known here
-        if (d->keys) memset(d->keys, 0, (size_t)d->blocks * 128 * sizeof(GridKey));
-        if (d->ended) memset(d->ended, 0, (size_t)d->blocks * 128 * sizeof(uint32_t));
+        grid_silence(d);
+        if (d->extra) memset(d->extra, 0, (size_t)d->blocks * 128 * sizeof(uint32_t));
         walk_seek(d, gcTick[GRID_AT(first[i] - 1)] + 1);
-        walk_to(d, gcTick[GRID_AT(first[i + 1] - 1)], net_events);
+        walk_to(d, gcTick[GRID_AT(first[i + 1] - 1)], early_events);
     }
     for (int i = 0; i < parts; i++) gk_room(part[i], gkBlocks);
     #pragma omp parallel for schedule(static) num_threads(parts)
-    for (uint32_t b = 0; b < gkBlocks; b++)
-        for (uint32_t slot = b * 128; slot < (b + 1) * 128; slot++)
-        {
-            GridKey k = grid.keys[slot];
-            for (int i = 1; i < parts; i++)
-            {
-                const GridKey net = part[i]->keys[slot];
-                part[i]->keys[slot] = k;
-                k = key_after(k, net, part[i]->ended[slot]);
-            }
-        }
+    for (uint32_t key = 0; key < 128; key++) parts_connect(part, parts, key);
     #pragma omp parallel for schedule(static, 1) num_threads(parts)
     for (int i = 1; i < parts; i++)
     {
         Decoder* d = part[i];
-        open_from_keys(d);
         d->notes = 0;
         walk_seek(d, gcTick[GRID_AT(first[i] - 1)] + 1);
         decode_columns(d, GRID_AT(first[i]), first[i + 1] - first[i]);
@@ -553,9 +562,10 @@ static int decode_parallel(int row, int n)
     }
     // it goes on from where the last one is
     Decoder* d = part[parts - 1];
-    const struct { GridKey* keys; uint32_t* ended; uint32_t blocks, cap; } old = {grid.keys, grid.ended, grid.blocks, grid.cap};
-    grid.keys = d->keys; grid.ended = d->ended; grid.blocks = d->blocks; grid.cap = d->cap; // the sizes too: it may have found new blocks
-    d->keys = old.keys; d->ended = old.ended; d->blocks = old.blocks; d->cap = old.cap;
+    const struct { uint32_t *held, *extra, *limit, blocks, cap; } old = {grid.held, grid.extra, grid.limit, grid.blocks, grid.cap};
+    grid.held = d->held; grid.extra = d->extra; grid.limit = d->limit; grid.blocks = d->blocks; grid.cap = d->cap; // the sizes too: it may have found new blocks
+    d->held = old.held; d->extra = old.extra; d->limit = old.limit; d->blocks = old.blocks; d->cap = old.cap;
+    memcpy(grid.full, d->full, sizeof(grid.full));
     memcpy(grid.count, d->count, sizeof(grid.count));
     for (int k = 0; k < 128; k++) memcpy(grid.open[k], d->open[k], (size_t)grid.count[k] * sizeof(GridOpen));
     grid.time = d->time;
@@ -571,4 +581,7 @@ static void grid_decode(int row, int n)
 #endif
     decode_columns(&grid, row, n);
 }
+
+#include "backwards.h"
 #endif
+

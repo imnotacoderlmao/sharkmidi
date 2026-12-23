@@ -14,13 +14,13 @@ and a synth that supports [KDMAPI](https://github.com/KeppySoftware/OmniMIDI/blo
 
 ## Soundfonts
 
-drop .sf2 / .sfz files into the window like midis, or add them after the other arguments. while there are any the builtin synth plays instead of KDMAPI. with several of them the first one that has an instrument plays it, a new drop replaces the old ones, `f` unloads them. `make builtin_synth=false` leaves the synth out
+drop .sf2 / .sfz files into the window like midis, or add them after the other arguments. while there are any the builtin synth plays instead of KDMAPI. with several of them the first one that has an instrument plays it, a new drop replaces the old ones, `f` unloads them. the ones that should always be there go into `sharksynth.conf` (see below). `make builtin_synth=false` leaves the synth out
 
 ## sharksynth
 
 the builtin synth can also be used by other players: `make sharksynth` makes it a library with the functions of KDMAPI, `build/sharksynth/libOmniMIDI.so` (`OmniMIDI.dll` with MinGW). it has that name because players look for it. put it where they do: next to the player on windows, on linux for example with `LD_LIBRARY_PATH=(folder of the library) player`
 
-the first start makes `~/.config/sharksynth/sharksynth.conf` (`%APPDATA%\sharksynth\sharksynth.conf` on windows). there is no sound until a soundfont is in there. `SHARKSYNTH_CONF` in the environment can name another file. what can be set:
+the first start makes `~/.config/sharksynth/sharksynth.conf` (`%APPDATA%\sharksynth\sharksynth.conf` on windows). there is no sound until a soundfont is in there. sharkmidi reads the same file at its start and again with `q` (`buffer` only at the start), but does not make one. fonts that are given or dropped are used instead of the ones in there, and without any KDMAPI plays. `SHARKSYNTH_CONF` in the environment can name another file. what can be set:
 
 ```
 # the first font with an instrument plays it
@@ -28,9 +28,9 @@ font = ~/soundfonts/piano.sfz
 font = ~/soundfonts/gm.sf2
 # notes that can sound at once per key, 1 to 1024
 layers = 32
-# milliseconds of sound made in advance. more if it stutters
+# milliseconds of sound made in advance. more if it stutters. when it is not set, 21 in the library and 43 in sharkmidi
 buffer = 21
-# 1 is as loud as sharkmidi
+# 0 to 4, 1 is the usual loudness
 volume = 1
 # reverb and chorus
 effects = 1

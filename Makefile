@@ -12,7 +12,6 @@ use_tsc ?= false
 headless ?= false
 do_zstd ?= false
 stats_thread ?= false
-dont_overlap_remove ?= false
 builtin_synth ?= true
 
 IS_NATIVE   := $(call to_lower,$(do_compile_native))
@@ -22,7 +21,6 @@ USE_TSC     := $(call to_lower,$(use_tsc))
 IS_HEADLESS := $(call to_lower,$(headless))
 ZSTD_ON     := $(call to_lower,$(do_zstd))
 STATS_THREAD:= $(call to_lower,$(stats_thread))
-NO_OVERLAP_RM:= $(call to_lower,$(dont_overlap_remove))
 BUILTIN     := $(call to_lower,$(builtin_synth))
 
 IS_MINGW := $(findstring mingw,$(shell $(CC) -dumpmachine))$(findstring w64,$(shell $(CC) -dumpmachine))
@@ -51,10 +49,6 @@ endif
 
 ifeq ($(STATS_THREAD),true)
     CFLAGS += -DDEDICATED_STATS_THREAD
-endif
-
-ifeq ($(NO_OVERLAP_RM),true)
-    CFLAGS += -DDONT_OVERLAP_REMOVE
 endif
 
 ifeq ($(BUILTIN),true)
@@ -152,7 +146,6 @@ $(TARGET): $(OBJS)
 	@printf "headless            = %s\n" "$(call to_upper,$(IS_HEADLESS))"
 	@printf "do_zstd             = %s\n" "$(call to_upper,$(ZSTD_ON))"
 	@printf "stats_thread        = %s\n" "$(call to_upper,$(STATS_THREAD))"
-	@printf "dont_overlap_remove = %s\n" "$(call to_upper,$(NO_OVERLAP_RM))"
 	@printf "builtin_synth       = %s\n" "$(call to_upper,$(BUILTIN))"
 
 # miniaudio does little work while something plays, and is less than half as big like this

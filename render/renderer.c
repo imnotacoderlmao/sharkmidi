@@ -30,6 +30,15 @@ static int paletteUploadPending = 0, isInitialized = 0;
 static Stretch stretch;      // the page being drawn, n is 0 when it is not stretched
 static int gridValid;        // the grid has the columns of the frame before
 static int notesValid;       // the bent notes are the ones of the frame before. at most one of the two is
+static int cursorValid;      // the decoder at the cursor is where it was in the frame before
+
+// with more bytes of events in a frame than this the columns are made backwards, see backwards.h. some millions of notes per second are fewer.
+// it stays like that for some frames after the last one, because to start the decoder again takes a while
+#ifndef FRAME_BYTES
+#define FRAME_BYTES (1 << 20)
+#define VIEW_BYTES (64 << 20) // the same for a view that is all new
+#endif
+#define BACK_FRAMES 30
 
 // ---- pitch ----------------------------------------------------------------------------------------------------
 // a channel's pitch at the cursor, in semitones: its bend (times the bend range), the fine and coarse tuning. the events come
@@ -144,9 +153,7 @@ static Chunk* chunks;
 static uint32_t noteGpuCap;
 static GLuint noteShader, noteVAO, noteVBO, frameUBO;
 static int64_t portaNext;    // the first event of bendArr the notes have not looked at
-#ifdef DONT_OVERLAP_REMOVE
-static uint32_t* noteBelow;  // the older note of the same key that sounds too. every note on is a note here, and a note off ends the newest
-#endif
+static uint32_t* noteBelow;  // the note under it in the stack of its slot, see grid.h
 
 typedef struct
 {
@@ -170,11 +177,8 @@ static void __attribute__((noinline)) notes_grow(void)
     noteCap = noteCap ? noteCap * 2 : 1 << 16;
     notes = (Note*)realloc(notes, (size_t)noteCap * sizeof(Note));
     chunks = (Chunk*)realloc(chunks, (noteCap >> CHUNK_SHIFT) * sizeof(Chunk));
-#ifdef DONT_OVERLAP_REMOVE
     noteBelow = (uint32_t*)realloc(noteBelow, (size_t)noteCap * sizeof(uint32_t));
-    if (!noteBelow) grid_oom();
-#endif
-    if (!notes || !chunks) grid_oom();
+    if (!notes || !chunks || !noteBelow) grid_oom();
     for (uint32_t i = 0; i < noteN >> CHUNK_SHIFT; i++)
         chunks[i].dirty = 1; // the buffer is made again too
 }
@@ -183,12 +187,10 @@ static void notes_free(void)
 {
     free(notes);
     free(chunks);
+    free(noteBelow);
     notes = NULL;
     chunks = NULL;
-#ifdef DONT_OVERLAP_REMOVE
-    free(noteBelow);
     noteBelow = NULL;
-#endif
     noteN = noteCap = noteGpuCap = 0;
     notesValid = 0;
     glBindBuffer(GL_ARRAY_BUFFER, noteVBO);
@@ -221,35 +223,22 @@ static inline __attribute__((always_inline)) void note_events(Decoder* d, const 
             continue;
         }
         const uint32_t block = gk_block(d, track, st & 0x0F);
-        GridKey* keys = d->keys + (size_t)block * 128;
+        uint32_t *held = d->held + (size_t)block * 128, *newest = d->extra + (size_t)block * 128;
         GridBlock* info = &gkInfo[block];
         do {
             const uint32_t key = *p++;
-            GridKey* k = &keys[key];
             if ((st & 0xF0) == 0x80)
             {
-                if (!KEY_SOUNDS(*k)) continue;
-                k->held -= KEY_ONE;
-#ifndef DONT_OVERLAP_REMOVE
-                if (KEY_SOUNDS(*k)) continue;
-#endif
-                const uint32_t n = k->start;
+                if (held[key] == 0) continue;
+                held[key]--;
+                const uint32_t n = newest[key];
                 Chunk* c = &chunks[n >> CHUNK_SHIFT];
                 notes[n].end = c->maxEnd = tick ? (int32_t)tick : 1;
                 c->open--;
                 c->dirty = 1;
-#ifdef DONT_OVERLAP_REMOVE
-                k->start = noteBelow[n];
-#endif
+                newest[key] = noteBelow[n];
                 continue;
             }
-#ifdef DONT_OVERLAP_REMOVE
-            const uint32_t below = KEY_SOUNDS(*k) ? k->start : 0;
-#endif
-            k->held += KEY_ONE;
-#ifndef DONT_OVERLAP_REMOVE
-            if (k->held >= 2 * KEY_ONE) continue; // a note on of a key that sounds already is not a note
-#endif
             if (UNLIKELY((noteN & (CHUNK_NOTES - 1)) == 0))
             {
                 if (noteN == noteCap) notes_grow();
@@ -257,10 +246,8 @@ static inline __attribute__((always_inline)) void note_events(Decoder* d, const 
             }
             chunks[noteN >> CHUNK_SHIFT].open++;
             chunks[noteN >> CHUNK_SHIFT].dirty = 1;
-#ifdef DONT_OVERLAP_REMOVE
-            noteBelow[noteN] = below;
-#endif
-            k->start = noteN;
+            noteBelow[noteN] = held[key]++ > 0 ? newest[key] : 0;
+            newest[key] = noteN;
             const uint32_t from = info->src != 0xFF ? info->src : info->last; // CC 84 first
             const uint32_t glide = from == 0xFF ? 0 : (uint8_t)(from - key);
             info->src = 0xFF;
@@ -291,15 +278,13 @@ static void notes_compact(int viewStart)
             chunks[n] = chunks[i];
             chunks[n].dirty = 1;
         }
-#ifdef DONT_OVERLAP_REMOVE
         const uint32_t used = MIN(noteN - (i << CHUNK_SHIFT), CHUNK_NOTES); // the last one is not full, what is after its notes is garbage
         for (uint32_t k = 0; k < used; k++) // an older note that still sounds has been moved already
             noteBelow[(n << CHUNK_SHIFT) + k] = note_moved(moved, noteBelow[(i << CHUNK_SHIFT) + k]);
-#endif
         n++;
     }
     for (size_t i = 0; i < (size_t)grid.blocks * 128; i++)
-        if (KEY_SOUNDS(grid.keys[i])) grid.keys[i].start = note_moved(moved, grid.keys[i].start);
+        if (grid.held[i] > 0) grid.extra[i] = note_moved(moved, grid.extra[i]);
     noteN -= (count - n) << CHUNK_SHIFT;
     free(moved);
 }
@@ -310,7 +295,11 @@ static void notes_update(int viewStart, int viewEnd, int64_t from)
     static int lastViewStart, lastViewEnd;
     int64_t jump = -1;
     if (notesValid && viewStart > lastViewEnd) jump = walk_jump(&grid, viewStart);
-    else walkJumps = 0;
+    if (jump < 0)
+    {
+        if (walkJumps == 2) notesValid = 0;
+        walkJumps = 0;
+    }
     if (!notesValid || viewStart < lastViewStart || jump >= 0)
     {
         grid_silence(&grid);
@@ -319,7 +308,7 @@ static void notes_update(int viewStart, int viewEnd, int64_t from)
         noteN = 0;
         noteCompactAt = 1 << 16;
         if (jump < 0) portaNext = 0;
-        walk_seek(&grid, jump < 0 ? from : jump);
+        walk_seek(&grid, jump < 0 ? MIN(from, walk_back(viewStart, 0)) : jump);
         notesValid = 1;
     }
     walk_to(&grid, viewEnd, note_events);
@@ -428,12 +417,15 @@ static void notes_init(void)
 // the cells are a texture of 128 x columns (a column of the screen is a row of it, so a column is uploaded in one piece), used as a
 // ring: a frame that scrolls writes the columns that came in over the ones that went out, nothing moves. one triangle puts it on
 // the screen
-static GLuint gridTex, gridLitTex, gridShader;
-static GLint ugOff, ugCols, ugPad, ugLanes, ugGlow;
+static GLuint gridTex, gridLitTex, gridShader; // gridLitTex: see grid_light
+#define LIT_W 1024
+#define LIT_KEY (GRID_OPEN / 2) // notes per key
+static GLint ugOff, ugCols, ugPad, ugLanes, ugGlow, ugTick, ugCursor;
 static int gridTexW, gridWT, gridStationary, gridViewStart;
 static int64_t gridBase;     // the pixel (from tick 0) that is in row 0 of the ring, the next one is in row 1 and so on, modulo the width
 static int64_t gridEnd;      // the pixel after the last one the grid has
 static Stretch gridStretch;
+static int gridBack;         // the frames that are still made backwards, the decoder is not where the grid is then
 
 static void grid_texture(GLuint tex, GLint format, int w, int h, GLenum layout)
 {
@@ -457,9 +449,11 @@ static void grid_init(void)
     ugPad   = glGetUniformLocation(gridShader, "uPad");
     ugLanes = glGetUniformLocation(gridShader, "uLanes");
     ugGlow  = glGetUniformLocation(gridShader, "uGlow");
+    ugTick  = glGetUniformLocation(gridShader, "uTick");
+    ugCursor = glGetUniformLocation(gridShader, "uCursor");
     glGenTextures(1, &gridTex);
     glGenTextures(1, &gridLitTex);
-    grid_texture(gridLitTex, GL_RGBA32UI, 128, 1, GL_RGBA_INTEGER);
+    grid_texture(gridLitTex, GL_R32UI, LIT_W, 1 + 128 * LIT_KEY / LIT_W, GL_RED_INTEGER);
 }
 
 // the last tick that is at or before the middle of column c of the view
@@ -480,14 +474,22 @@ static int64_t column_tick(int c, int viewStart, int64_t originPx)
 // row i of the view the grid has now
 static inline int grid_row(int64_t i) { return (int)((gridEnd - gcW - gridBase + i) % gcW); }
 
+static inline int go_over(GridOpen a, GridOpen b) // a is on top of b
+{
+    if (a.start != b.start) return a.start > b.start;
+    const uint32_t ca = gkInfo[a.slot >> 7].channel, cb = gkInfo[b.slot >> 7].channel;
+    return ca != cb ? ca > cb : a.place > b.place;
+}
+
 // the decoder has to start again for a view that starts at tick t. what sounds there is in the column of the old view at t, if it has
 // one, and the notes that are covered there are in the columns after it, where they come out. those are put back and the decoder
-// goes on from that column. otherwise it starts with silence at from
+// goes on from that column. but a note that was covered all the time is not known, and its note off would end another one of its slot.
+// so when all that were found started not too long ago (walk_back) the decoder starts with silence before them, and then all is as it
+// should be. it does that too without a column at t, not after from
 #define GRID_HELD 16
 static void grid_restart(int64_t t, int64_t from)
 {
     static GridOpen held[128][GRID_HELD]; // per key, oldest first
-    static uint8_t velocity[128][GRID_HELD];
     int n[128] = {0};
     int lo = 0, hi = gridValid ? gcW : 0;
     while (lo < hi) // columns at or before t
@@ -497,7 +499,7 @@ static void grid_restart(int64_t t, int64_t from)
     }
     if (lo > 0)
     {
-        from = gcTick[grid_row(lo - 1)];
+        int64_t oldest = from = gcTick[grid_row(lo - 1)];
         const GridCell* prev = NULL;
         for (int c = lo - 1; c < gcW; c++)
         {
@@ -510,31 +512,39 @@ static void grid_restart(int64_t t, int64_t from)
                 if (id == 0 || (prev && prev[k].id[l] == id) || n[k] == GRID_HELD) continue;
                 const int64_t start = cell_start(id, gcTick[row]);
                 if (start > from) continue;
-                const uint32_t slot = gcSlot[(size_t)row * 128 + k].of[l];
+                const GridSlots* s = &gcSlot[(size_t)row * 128 + k];
+                const GridOpen o = {s->of[l], (uint32_t)start, s->place[l]};
                 int have = 0, at = n[k];
-                for (int j = 0; j < n[k]; j++) have |= held[k][j].slot == slot;
+                for (int j = 0; j < n[k]; j++) have |= held[k][j].slot == o.slot && held[k][j].place == o.place;
                 if (have) continue;
-                for (; at > 0 && held[k][at - 1].start > (uint32_t)start; at--)
-                {
-                    held[k][at] = held[k][at - 1];
-                    velocity[k][at] = velocity[k][at - 1];
-                }
-                held[k][at] = (GridOpen){slot, (uint32_t)start};
-                velocity[k][at] = cell[k].velocity[l];
+                for (; at > 0 && go_over(held[k][at - 1], o); at--) held[k][at] = held[k][at - 1];
+                held[k][at] = o;
                 n[k]++;
+                oldest = MIN(oldest, start);
             }
             prev = cell;
         }
-        from++;
+        const int64_t back = walk_back(from, 0);
+        if (oldest >= back)
+        {
+            memset(n, 0, sizeof(n));
+            from = back;
+        }
+        else
+            from++;
     }
+    else if (from > 0)
+        from = MIN(from, walk_back(t, 0));
     grid_silence(&grid);
     for (int k = 0; k < 128; k++)
         for (int i = 0; i < n[k]; i++)
         {
-            grid.keys[held[k][i].slot] = (GridKey){held[k][i].start, KEY_ONE | velocity[k][i]};
-            go_push(&grid, (uint32_t)k, held[k][i].slot, held[k][i].start);
+            uint32_t* height = &grid.held[held[k][i].slot];
+            *height = MAX(*height, held[k][i].place >> 8);
+            go_push(&grid, (uint32_t)k, held[k][i]);
         }
     walk_seek(&grid, from);
+    grid.notes = back_notes(grid.time.off);
 }
 
 // the start of the oldest note at the left edge
@@ -563,20 +573,31 @@ static void grid_update(int viewStart, int64_t originPx, int64_t from)
         else if (originPx >= gridEnd - W)
             first = (int)MAX(gridEnd - originPx, 0);
     }
-    if (first > 0) walkJumps = 0;
-    if (first == W) return;
-    const int64_t t0 = column_tick(first, viewStart, originPx);
+    int64_t jump = -1;
     if (first == 0 && gridValid)
     {
-        const int64_t jump = gcTick[grid_row(gcW - 1)] < t0 ? walk_jump(&grid, t0) : -1;
+        const int64_t t = column_tick(0, viewStart, originPx);
+        if (gcTick[grid_row(gcW - 1)] < t) jump = walk_jump(&grid, t);
         if (jump >= 0)
         {
             from = jump;
             gridValid = 0; // nothing of the old view is of use
         }
     }
+    if (jump < 0)
+    {
+        if (walkJumps == 2) first = gridValid = cursorValid = 0;
+        walkJumps = 0;
+    }
+    if (first == W) return;
+    const int64_t t0 = column_tick(first, viewStart, originPx);
     // the decoder is at the last column of the grid, it can go on when the first new one is not before that
-    if (!gridValid || gcTick[grid_row(gcW - 1)] > t0)
+    const int64_t work = offset_after(column_tick(W - 1, viewStart, originPx)) - offset_after(first > 0 ? gcTick[grid_row(gcW - 1)] : t0);
+    const int behind = gridBack > 0;
+    if (first == 0) gridBack = 0;
+    if (work > (first > 0 ? FRAME_BYTES : VIEW_BYTES)) gridBack = BACK_FRAMES;
+    else if (gridBack > 0) gridBack--;
+    if (gridBack == 0 && (!gridValid || behind || gcTick[grid_row(gcW - 1)] > t0))
         grid_restart(t0, from);
     cols_resize(W);
     if (gridTexW != W) grid_texture(gridTex, GL_RGBA32UI, 128, W, GL_RGBA_INTEGER);
@@ -587,7 +608,8 @@ static void grid_update(int viewStart, int64_t originPx, int64_t from)
     const int start = grid_row(first);
     for (int c = first, row = start; c < W; c++, row = row + 1 == W ? 0 : row + 1)
         gcTick[row] = column_tick(c, viewStart, originPx);
-    grid_decode(start, W - first);
+    if (gridBack > 0) grid_backwards(start, W - first, first > 0, first == 0 || !behind);
+    else grid_decode(start, W - first);
     glBindTexture(GL_TEXTURE_2D, gridTex);
     const int n = MIN(W - first, W - start);
     glTexSubImage2D(GL_TEXTURE_2D, 0, 0, start, 128, n, GL_RGBA_INTEGER, GL_UNSIGNED_INT, gcCell + (size_t)start * 128);
@@ -601,38 +623,100 @@ static void grid_update(int viewStart, int64_t originPx, int64_t from)
     gridValid = 1;
 }
 
-// the notes under the cursor: the cells at it, and the ones a little to the right that started before it (a note that is covered at
-// the cursor and comes out again), up to four per lane
-#define GRID_LIT_COLUMNS 64
-static void grid_light(int32_t tick, float cursorX)
+// ---- glow: the notes that sound at the cursor are lit, all of what is seen of them ----
+// a note right of the cursor that started before it sounds at the cursor, that is seen from the cell alone. for the ones left of it
+// there is a second decoder that stays at the cursor. what sounds there goes to a texture for the shader to look notes up in: the ids
+// of all keys one after the other, those of a key oldest first, and in row 0 where every key starts
+static Decoder atCursor;
+static int32_t cursorTick;
+
+static uint32_t lit[LIT_W + 128 * LIT_KEY];
+
+static void lit_send(uint32_t n)
 {
-    uint32_t lit[128][4] = {{0}};
-    uint8_t n[128] = {0};
-    const int at = MAX(0, MIN((int)((cursorX + 1.0f) * 0.5f * (float)gcW), gcW - 1));
-    const uint32_t now = (uint32_t)(tick % GRID_TICKS);
-    const GridCell* prev = NULL;
-    for (int c = at; c < MIN(at + GRID_LIT_COLUMNS, gcW); c++)
-    {
-        const GridCell* cell = gcCell + (size_t)grid_row(c) * 128;
-        for (int i = 0; i < 256; i++)
-        {
-            const int k = i >> 1, l = i & 1;
-            const uint32_t x = cell[k].id[l];
-            if (x == 0 || (prev && prev[k].id[l] == x) || n[k] == 4) continue;
-            if ((now + GRID_TICKS + 1 - (x & 0xFFFFFF)) % GRID_TICKS >= GRID_TICKS / 2) continue; // starts after the cursor
-            if (lit[k][0] == x || lit[k][1] == x || lit[k][2] == x) continue;
-            lit[k][n[k]++] = x;
-        }
-        prev = cell;
-    }
+    lit[128] = n;
     glBindTexture(GL_TEXTURE_2D, gridLitTex);
-    glTexSubImage2D(GL_TEXTURE_2D, 0, 0, 0, 128, 1, GL_RGBA_INTEGER, GL_UNSIGNED_INT, lit);
+    glTexSubImage2D(GL_TEXTURE_2D, 0, 0, 0, LIT_W, 1 + (int)((n + LIT_W - 1) / LIT_W), GL_RED_INTEGER, GL_UNSIGNED_INT, lit);
     glBindTexture(GL_TEXTURE_2D, 0);
 }
 
-static void grid_render(int32_t tick, int pad, float cursorX)
+static void lit_upload(void)
 {
-    if (EnableGlow) grid_light(tick, cursorX);
+    uint32_t n = 0;
+    for (uint32_t k = 0; k < 128; k++)
+    {
+        lit[k] = n;
+        const int count = go_clean(&atCursor, k);
+        for (int i = MAX(0, count - LIT_KEY); i < count; i++)
+            lit[LIT_W + n++] = cell_id(atCursor.open[k][i]);
+    }
+    lit_send(n);
+}
+
+// the first column of the view that is not before tick
+static int grid_column(int64_t tick)
+{
+    int lo = 0, hi = gcW;
+    while (lo < hi)
+    {
+        const int mid = lo + (hi - lo) / 2;
+        if (gcTick[grid_row(mid)] < tick) lo = mid + 1; else hi = mid;
+    }
+    return lo;
+}
+
+// the notes that are seen at the cursor, without the ones under them
+static void lit_column(int32_t tick)
+{
+    int c = grid_column(tick);
+    if (c > 0 && (c == gcW || gcTick[grid_row(c)] > tick)) c--;
+    const int row = grid_row(c);
+    uint32_t n = 0;
+    for (int k = 0; k < 128; k++)
+    {
+        const uint32_t* id = gcCell[(size_t)row * 128 + k].id;
+        const int later = id[1] && cell_start(id[1], gcTick[row]) > cell_start(id[0], gcTick[row]);
+        lit[k] = n;
+        if (id[!later]) lit[LIT_W + n++] = id[!later];
+        if (id[later]) lit[LIT_W + n++] = id[later];
+    }
+    lit_send(n);
+}
+
+static void grid_light(int32_t tick)
+{
+    static int back; // as gridBack
+    if (back > 0) back--;
+    if (cursorValid && tick >= cursorTick && tick - cursorTick <= WindowTicks && offset_after(tick) - offset_after(cursorTick) > FRAME_BYTES) back = BACK_FRAMES;
+    if (back > 0)
+    {
+        lit_column(tick);
+        cursorValid = 2;
+        cursorTick = tick;
+        return;
+    }
+    if (cursorValid == 2) cursorValid = 0;
+    if (!cursorValid || tick < cursorTick || tick - cursorTick > WindowTicks)
+    {
+        const int64_t from = walk_back(tick, walkJumps == 2);
+        if (!cursorValid || tick < cursorTick || from > atCursor.time.tick)
+        {
+            grid_silence(&atCursor);
+            walk_seek(&atCursor, from);
+            cursorValid = 0;
+        }
+    }
+    const int64_t before = atCursor.time.idx;
+    walk_to(&atCursor, tick, grid_events);
+    if (!cursorValid || atCursor.time.idx != before) lit_upload();
+    cursorValid = 1;
+    cursorTick = tick;
+}
+
+static void grid_render(int32_t tick, int pad)
+{
+    if (EnableGlow) grid_light(tick);
+    else cursorValid = 0;
     NotesDrawnLastFrame = (int)(gcNotes[grid_row(gcW - 1)] - gcNotes[grid_row(0)]);
     glUseProgram(gridShader);
     glUniform1i(ugOff, grid_row(0));
@@ -640,6 +724,8 @@ static void grid_render(int32_t tick, int pad, float cursorX)
     glUniform1f(ugPad, (float)pad);
     glUniform1f(ugLanes, 128.0f / (float)(fbHeight - 2 * pad));
     glUniform1i(ugGlow, EnableGlow);
+    glUniform1i(ugTick, (int)(tick % GRID_TICKS));
+    glUniform1i(ugCursor, grid_column(tick));
     glActiveTexture(GL_TEXTURE2); glBindTexture(GL_TEXTURE_1D, paletteTex);
     glActiveTexture(GL_TEXTURE1); glBindTexture(GL_TEXTURE_2D, gridLitTex);
     glActiveTexture(GL_TEXTURE0); glBindTexture(GL_TEXTURE_2D, gridTex);
@@ -709,8 +795,9 @@ void Renderer_Init(void)
 static void forget_file(void)
 {
     isInitialized = 0;
-    gridValid = notesValid = 0;
+    gridValid = notesValid = cursorValid = 0;
     grid_forget();
+    decoder_free(&atCursor);
     pitch_free();
 }
 
@@ -734,6 +821,7 @@ void Renderer_Dispose(void)
     notes_free();
     cols_resize(0);
     ev_reader_free(&grid.reader);
+    ev_reader_free(&atCursor.reader);
     const GLuint textures[] = { paletteTex, gridTex, gridLitTex }, buffers[] = { noteVBO, frameUBO }, arrays[] = { emptyVAO, noteVAO };
     glDeleteTextures(3, textures);
     glDeleteBuffers(2, buffers);
@@ -809,7 +897,7 @@ void Renderer_Render(double now, int pad) // now: the tick of the cursor, it can
     {
         if (notesValid) notes_free();
         grid_update(viewStart, originPx, from);
-        grid_render(tick, pad, cursorX);
+        grid_render(tick, pad);
     }
     draw_cursor(cursorX, yBottom, yTop);
 }

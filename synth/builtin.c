@@ -14,10 +14,12 @@
 #include "sharksynth/fonts.h"
 #include "sharksynth/sfz.h"
 #include "sharksynth/load.h"
+#include "sharksynth/settings.h"
 
 static atomic_int active;
 static int running;                                     // the engine is
-static pthread_mutex_t fontLock = PTHREAD_MUTEX_INITIALIZER; // one drop at a time
+static pthread_mutex_t fontLock = PTHREAD_MUTEX_INITIALIZER; // one drop at a time, and the settings
+static int ownFonts;                                    // the fonts are not up to sharksynth.conf anymore: others were dropped, or they were unloaded
 static atomic_uint plays;
 
 int Synth_IsFont(const char* path)
@@ -29,23 +31,35 @@ static int start_engine(void)
 {
     if (running) return 1;
     if (!audioStart()) { puts("no memory or thread for the synth"); return 0; }
-    const int device = AudioOut_Open(RATE, 1024, pullAudioFromRing, &audioEngine.outputLatency);
+    if (!settings.effects) atomic_store(&effectsEnabled, 0);
+    if (settings.buffer) audioEngine.playTarget = audioEngine.leastTarget = settings_frames();
+    // with a short buffer the device may only take as much at a time as the library lets it
+    const int device = AudioOut_Open(RATE, audioEngine.leastTarget < 2048 ? BLOCK : 1024, pullAudioFromRing, &audioEngine.outputLatency);
     if (!device) puts("no audio device, the synth plays for nobody");
     audioRun(device);
     return running = audioEngine.engineThread != NULL;
 }
 
+static int load_fonts(char* const* paths, int count) // with fontLock
+{
+    tsf* font = fonts_load(paths, count);
+    if (!font) return 0;
+    if (!start_engine()) { tsf_close(font); return 0; }
+    postAudioCommand((AudioCommand){ .type = AUDIO_CMD_SF, .ptr = font }, 1);
+    atomic_store(&active, 1);
+    return 1;
+}
+
+static void unload_fonts(void) // with fontLock
+{
+    if (atomic_exchange(&active, 0)) postAudioCommand((AudioCommand){ .type = AUDIO_CMD_SF, .ptr = NULL }, 1);
+}
+
 int Synth_LoadFonts(char* const* paths, int count)
 {
     pthread_mutex_lock(&fontLock);
-    tsf* font = fonts_load(paths, count);
-    int ok = font != NULL;
-    if (ok && !start_engine()) { tsf_close(font); ok = 0; }
-    if (ok)
-    {
-        postAudioCommand((AudioCommand){ .type = AUDIO_CMD_SF, .ptr = font }, 1);
-        atomic_store(&active, 1);
-    }
+    const int ok = load_fonts(paths, count);
+    if (ok) ownFonts = 1;
     pthread_mutex_unlock(&fontLock);
     return ok;
 }
@@ -53,7 +67,53 @@ int Synth_LoadFonts(char* const* paths, int count)
 void Synth_UnloadFonts(void)
 {
     pthread_mutex_lock(&fontLock);
-    if (atomic_exchange(&active, 0)) postAudioCommand((AudioCommand){ .type = AUDIO_CMD_SF, .ptr = NULL }, 1);
+    unload_fonts();
+    ownFonts = 1;
+    pthread_mutex_unlock(&fontLock);
+}
+
+// returns whether the fonts in there are other ones than before
+static int read_config(void) // with fontLock
+{
+    const int count = settings.numFonts, layers = settings.layers, effectsOn = settings.effects;
+    char path[4096], *fonts[MAX_FONTS];
+    int usual;
+    memcpy(fonts, settings.fonts, sizeof(fonts));
+    settings.numFonts = 0; // these are freed here
+    settings_load(path, sizeof(path), &usual);
+    audioSettings.volume = settings_volume();
+    if (settings.layers != layers) Synth_SetLayers(settings.layers); // otherwise it stays what it was set to with the keys
+    if (running && settings.effects != effectsOn) atomic_store(&effectsEnabled, settings.effects);
+    int other = count != settings.numFonts;
+    for (int i = 0; i < count; i++)
+    {
+        other = other || strcmp(fonts[i], settings.fonts[i]);
+        free(fonts[i]);
+    }
+    return other;
+}
+
+static int configLoaded; // the last time the fonts in there were wanted they could be loaded
+static void load_config_fonts(void) // with fontLock
+{
+    configLoaded = settings.numFonts && load_fonts(settings.fonts, settings.numFonts);
+    if (!settings.numFonts) unload_fonts();
+}
+
+void Synth_Init(char* const* paths, int count)
+{
+    pthread_mutex_lock(&fontLock);
+    read_config();
+    ownFonts = count > 0 && load_fonts(paths, count);
+    if (!ownFonts) load_config_fonts();
+    pthread_mutex_unlock(&fontLock);
+}
+
+void Synth_ReadConfig(void)
+{
+    pthread_mutex_lock(&fontLock);
+    const int other = read_config();
+    if (!ownFonts && (other || !configLoaded)) load_config_fonts();
     pthread_mutex_unlock(&fontLock);
 }
 
@@ -140,5 +200,5 @@ int Synth_SetLayers(int layers)
 
 int Synth_Layers(void) { return audioSettings.maxLayers; }
 int Synth_Voices(void) { return atomic_load(&audioEngine.statActiveVoices) + atomic_load(&audioEngine.statStampedNotes); }
-int Synth_Load(void) { return atomic_load(&audioEngine.statCpuLoadPct); }
+float Synth_Load(void) { return (float)atomic_load(&audioEngine.statCpuLoad) / LOAD_SCALE; }
 #endif

@@ -214,7 +214,7 @@ void update_playback_stats(double sdt)
         AddCommas(current_clock), AddCommas(maxTick), AddCommas(playednotes), AddCommas(totalnotes),
         AddCommas(notespersec), bpm, AddCommas(1 / delta));
     if (Synth_Active())
-        printf(" | %s voices, %d%% load", AddCommas(Synth_Voices()), Synth_Load());
+        printf(" | %s voices, %.1f%% load", AddCommas(Synth_Voices()), Synth_Load());
     else if (voicefetching)
         printf(" | %s voices", AddCommas(KDMAPI_GetVoiceCount()));
     fputs("    \r", stdout);

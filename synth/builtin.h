@@ -6,6 +6,8 @@
 #define SYNTH_MAX_LAYERS 1024
 #ifdef BUILTIN_SYNTH
 int Synth_IsFont(const char* path);                     // .sf2 or .sfz, in upper or lower case
+void Synth_Init(char* const* paths, int count);         // comes first: reads sharksynth.conf, and loads these fonts, or without any the ones in there
+void Synth_ReadConfig(void);                            // reads it again. its fonts count until others are dropped or they are unloaded, its buffer only from the start
 int Synth_LoadFonts(char* const* paths, int count);     // instead of the ones before. when several have an instrument the first one plays it. 0: none could be loaded, nothing changes then
 void Synth_UnloadFonts(void);
 int Synth_Active(void);                                 // there are fonts
@@ -22,11 +24,13 @@ void Synth_Reset(void);                                 // drops all voices
 int Synth_SetLayers(int layers);                        // voices per key, returns what it is now
 int Synth_Layers(void);
 int Synth_Voices(void);
-int Synth_Load(void);                                   // time it takes to render, in % of the time there is
+float Synth_Load(void);                                 // time it takes to render, in % of the time there is
 #else
 static inline int Synth_IsFont(const char* path) { (void)path; return 0; }
 static inline int Synth_LoadFonts(char* const* paths, int count) { (void)paths; (void)count; return 0; }
 static inline void Synth_UnloadFonts(void) {}
+static inline void Synth_Init(char* const* paths, int count) { (void)paths; (void)count; }
+static inline void Synth_ReadConfig(void) {}
 static inline int Synth_Active(void) { return 0; }
 static inline void Synth_Close(void) {}
 static inline void Synth_OpenMidi(void) {}
@@ -38,6 +42,6 @@ static inline void Synth_Reset(void) {}
 static inline int Synth_SetLayers(int layers) { return layers; }
 static inline int Synth_Layers(void) { return 0; }
 static inline int Synth_Voices(void) { return 0; }
-static inline int Synth_Load(void) { return 0; }
+static inline float Synth_Load(void) { return 0.0f; }
 #endif
 #endif

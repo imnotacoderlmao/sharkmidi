@@ -39,6 +39,12 @@ jobs:
           unzip -q "$RUNNER_TEMP/glfw.zip" -d "$RUNNER_TEMP"
           echo "GLFW_WIN_DIR=$RUNNER_TEMP/glfw-3.4.bin.WIN64" >> "$GITHUB_ENV"
 
+      - name: miniaudio
+        run: |
+          mkdir "$RUNNER_TEMP/miniaudio"
+          curl -sSfL -o "$RUNNER_TEMP/miniaudio/miniaudio.h" https://raw.githubusercontent.com/mackron/miniaudio/0.11.26/miniaudio.h
+          echo "MINIAUDIO_DIR=$RUNNER_TEMP/miniaudio" >> "$GITHUB_ENV"
+
       - name: Build
         run: make -j"$(nproc)" CC="${{ matrix.cc }}"
 

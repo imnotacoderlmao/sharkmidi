@@ -170,6 +170,7 @@ static void key_callback(GLFWwindow* w, int key, int scancode, int action, int m
         }
         if (key == GLFW_KEY_Q)
         {
+            Synth_ReadConfig();
             if (Synth_Active()) Synth_Reset();
             else Sound_Init(singlethread);
         }

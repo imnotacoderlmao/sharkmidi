@@ -25,6 +25,7 @@
 #define IDLE_TARGET 1536u /* ring fill while idle; must exceed device callback size (1024) */
 #define RINGF 16384u      /* output ring frames (power of two, multiple of BLOCK) */
 #define NSTAMP (RINGF / GRAIN)
+#define LOAD_SCALE 100000 /* of statCpuLoad, at most 10000 % fit in the int */
 
 _Static_assert(BLOCK % GRAIN == 0 && RINGF % BLOCK == 0,
                "BLOCK must be a multiple of GRAIN and divide RINGF");
@@ -477,7 +478,7 @@ static struct {
     /* HUD statistics */
     atomic_int statActiveVoices;
     atomic_int statStampedNotes; /* sounding without a voice, see stamp.h */
-    atomic_int statCpuLoadPct;
+    atomic_int statCpuLoad;      /* % of the time there is, * LOAD_SCALE: the average moves in small steps */
 } audioEngine; /* what does not start as 0 is set in audioInitCore: with a value here all 18 MB of it would be in the executable */
 
 /* ---------- sharing work between the audio thread and its workers ---------- */

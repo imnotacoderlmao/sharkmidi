@@ -26,70 +26,11 @@
     #define CALL
 #endif
 
+#include "sharksynth/settings.h"
+
 static pthread_mutex_t apiLock = PTHREAD_MUTEX_INITIALIZER; // starting, stopping and loading, one at a time. sending does not wait for it
 
-// ---- settings: lines of `name = value`, # starts a comment ----
-#define MAX_FONTS 64
-static struct
-{
-    char* fonts[MAX_FONTS];
-    int numFonts;
-    int layers, buffer, effects;    // buffer: milliseconds
-    float volume;                   // 1 is as loud as sharkmidi
-} settings;
-
-static void add_font(const char* base, const char* name)
-{
-    if (settings.numFonts == MAX_FONTS || !*name) return;
-    const int absolute = *name == '/' || *name == '\\' || (*name && name[1] == ':');
-    const char* home = *name == '~' && name[1] == '/' ? getenv("HOME") : NULL;
-    const char *slash = strrchr(base, '/'), *back = strrchr(base, '\\');
-    if (back > slash) slash = back;
-    const int dir = absolute || home || !slash ? 0 : (int)(slash - base) + 1;
-    const size_t size = strlen(name) + (home ? strlen(home) : 0) + (size_t)dir + 1;
-    char* path = malloc(size);
-    if (!path) return;
-    snprintf(path, size, "%.*s%s%s", dir, base, home ? home : "", home ? name + 1 : name);
-    settings.fonts[settings.numFonts++] = path;
-}
-
-static void clear_fonts(void)
-{
-    while (settings.numFonts) free(settings.fonts[--settings.numFonts]);
-}
-
-static char* trim(char* s)
-{
-    while (*s == ' ' || *s == '\t') s++;
-    size_t n = strlen(s);
-    while (n && strchr(" \t\r\n", s[n - 1])) s[--n] = 0;
-    if (n > 1 && *s == '"' && s[n - 1] == '"') { s[n - 1] = 0; s++; }
-    return s;
-}
-
-static int read_settings(const char* path)
-{
-    FILE* f = font_open(path);
-    if (!f) return 0;
-    char line[4096];
-    while (fgets(line, sizeof(line), f))
-    {
-        char *name = trim(line), *value = strchr(name, '=');
-        if (*name == '#' || !value) continue;
-        *value++ = 0;
-        name = trim(name);
-        value = trim(value);
-        if (!strcmp(name, "font")) add_font(path, value);
-        else if (!strcmp(name, "layers")) settings.layers = atoi(value);
-        else if (!strcmp(name, "buffer")) settings.buffer = atoi(value);
-        else if (!strcmp(name, "effects")) settings.effects = atoi(value) != 0;
-        else if (!strcmp(name, "volume")) settings.volume = (float)atof(value);
-        else SYNTH_LOG("sharksynth: %s: there is no setting \"%s\"\n", path, name);
-    }
-    fclose(f);
-    return 1;
-}
-
+// ---- settings, see settings.h ----
 // written when there is no file yet. everything is commented out: what is not changed keeps following the defaults
 static const char firstSettings[] =
     "# sharksynth settings. they are read at synth start. not live. re-init the synth to apply changes you change something here.\n"
@@ -114,22 +55,6 @@ static const char firstSettings[] =
     "\n"
     "# reverb and chorus, 1 or 0\n"
     "#effects = 1\n";
-
-// an environment variable, in utf-8
-static int get_env(const char* name, char* out, size_t size)
-{
-    *out = 0;
-#if defined(_WIN32) || defined(_WIN64)
-    wchar_t wide[64], value[4096];
-    MultiByteToWideChar(CP_UTF8, 0, name, -1, wide, 64);
-    const DWORD n = GetEnvironmentVariableW(wide, value, 4096);
-    if (n == 0 || n >= 4096 || !WideCharToMultiByte(CP_UTF8, 0, value, -1, out, (int)size, NULL, NULL)) *out = 0;
-#else
-    const char* value = getenv(name);
-    if (value && strlen(value) < size) strcpy(out, value);
-#endif
-    return *out != 0;
-}
 
 // makes the folder of a file, and the ones it is in
 static void make_folder(const char* file)
@@ -167,35 +92,15 @@ static int write_first_settings(const char* path)
 
 static void load_settings(void)
 {
-    clear_fonts();
-    settings.layers = 32;
-    settings.buffer = 21;
-    settings.effects = 1;
-    settings.volume = 1.f;
-    char dir[3072], path[4096];
-    int usual = 0; // the path is the usual one, and there is a folder to make it in
-    if (get_env("SHARKSYNTH_CONF", dir, sizeof(dir))) snprintf(path, sizeof(path), "%s", dir);
-    else
-    {
-#if defined(_WIN32) || defined(_WIN64)
-        const char* sub = "";
-        usual = get_env("APPDATA", dir, sizeof(dir));
-#else
-        const char* sub = "";
-        usual = get_env("XDG_CONFIG_HOME", dir, sizeof(dir));
-        if (!usual) { usual = get_env("HOME", dir, sizeof(dir)); sub = "/.config"; }
-#endif
-        snprintf(path, sizeof(path), "%s%s/sharksynth/sharksynth.conf", usual ? dir : ".", sub);
-    }
-    if (!read_settings(path))
+    char path[4096];
+    int usual;
+    if (!settings_load(path, sizeof(path), &usual))
     {
         if (usual && write_first_settings(path)) SYNTH_LOG("sharksynth: made %s, put a soundfont in there\n", path);
         else SYNTH_LOG("sharksynth: can't read %s\n", path);
     }
     else if (!settings.numFonts) SYNTH_LOG("sharksynth: no \"font = ...\" in %s\n", path);
-    settings.layers = settings.layers < 1 ? 1 : settings.layers > MAXL ? MAXL : settings.layers;
-    settings.buffer = settings.buffer < 11 ? 11 : settings.buffer > 170 ? 170 : settings.buffer;
-    settings.volume = settings.volume < 0.f ? 0.f : settings.volume > 4.f ? 4.f : settings.volume;
+    if (!settings.buffer) settings.buffer = 21;
 }
 
 // a list of OmniMIDI ("sf.path=..." and "sf.enabled=0"), or just a path on every line
@@ -226,7 +131,7 @@ static void use_fonts(void)
 }
 
 static float masterVolume = 1.f;
-static void set_volume(void) { audioSettings.volume = 0.7f * settings.volume * masterVolume; }
+static void set_volume(void) { audioSettings.volume = settings_volume() * masterVolume; }
 
 static void engine_stop(void)
 {
@@ -262,7 +167,7 @@ static int engine_start(void)
     set_volume();
     if (!audioStart()) { SYNTH_LOG("sharksynth: no memory or thread\n"); return 0; }
     atomic_store(&effectsEnabled, settings.effects);
-    audioEngine.playTarget = audioEngine.leastTarget = (settings.buffer * RATE / 1000 + BLOCK - 1) / BLOCK * BLOCK;
+    audioEngine.playTarget = audioEngine.leastTarget = settings_frames();
     const int device = AudioOut_Open(RATE, BLOCK, pullAudioFromRing, &audioEngine.outputLatency);
     if (!device) SYNTH_LOG("sharksynth: no audio device\n");
     audioRun(device);
@@ -342,7 +247,7 @@ EXPORT uint32_t UnprepareLongData(void* data, uint32_t size) { (void)data; (void
 EXPORT uint32_t CALL SendDirectLongDataNoBuf(const char* data, uint32_t size) { send_long((const uint8_t*)data, size); return 0; }
 
 EXPORT uint64_t CALL GetVoiceCount(void) { return (uint64_t)(atomic_load(&audioEngine.statActiveVoices) + atomic_load(&audioEngine.statStampedNotes)); }
-EXPORT float CALL GetRenderingTime(void) { return (float)atomic_load(&audioEngine.statCpuLoadPct); }
+EXPORT float CALL GetRenderingTime(void) { return (float)atomic_load(&audioEngine.statCpuLoad) / LOAD_SCALE; }
 
 typedef struct
 {

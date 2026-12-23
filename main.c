@@ -13,7 +13,7 @@
 int main(int argc, char* argv[])
 {
     char welcome[] = 
-    "========== sharkmidi commit #50 ==========\n"
+    "========== sharkmidi commit #51 ==========\n"
 #ifdef USE_TSC_CLOCK
     "you are using a build of sharkmidi that uses __rdtsc() for time fetches. playback might drift a little.\n"
 #endif
@@ -30,6 +30,7 @@ int main(int argc, char* argv[])
 #endif
 #ifdef BUILTIN_SYNTH
     "with soundfonts (.sf2, .sfz) the builtin synth plays instead of KDMAPI. of several the first one that has an instrument plays it\n"
+    "they can also be in sharksynth.conf, see the readme\n"
     #ifdef NOT_HEADLESS
     "you can also drag and drop them to the window like midis\n"
     #endif
@@ -64,7 +65,7 @@ int main(int argc, char* argv[])
     puts(welcome);
     timer_calibrate();
     setbuf(stdout, NULL); // just for printf to print everytime its called
-    if (argc > 3) Synth_LoadFonts(argv + 3, argc - 3);
+    Synth_Init(argv + 3, argc - 3);
 #ifdef NOT_HEADLESS
     if (!Window_Init())
         return 1;

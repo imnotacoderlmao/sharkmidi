@@ -283,9 +283,10 @@ static int audioEngineThread(void *arg) {
         }
         atomic_store_explicit(&audioEngine.writePos, wr + BLOCK, memory_order_release);
 
-        double load = (get_time() - renderStart) * RATE / BLOCK;
-        int prevLoad = atomic_load(&audioEngine.statCpuLoadPct);
-        atomic_store(&audioEngine.statCpuLoadPct, (int)(0.95 * prevLoad + 0.05 * load * 100.0));
+        double load = (get_time() - renderStart) * RATE / BLOCK * 100.0;
+        if (load > 10000.0) load = 10000.0; // the process was stopped for a while
+        int prevLoad = atomic_load(&audioEngine.statCpuLoad);
+        atomic_store(&audioEngine.statCpuLoad, (int)(0.95 * prevLoad + 0.05 * load * LOAD_SCALE + 0.5));
     }
     return 0;
 }
