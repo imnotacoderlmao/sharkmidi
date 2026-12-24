@@ -1503,6 +1503,7 @@ int LoadMIDI(const char* filepath)
     keepIndex = trackcolors;
     start = get_time();
     merge_tracks(scans, trackAmount);
+    Tables_Share();
     free(scans);
     mergetime = get_time() - start;
 #ifdef ZSTD_EVENTS

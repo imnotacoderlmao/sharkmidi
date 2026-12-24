@@ -317,6 +317,86 @@ void Timing_Free(void)
     tmBlocks = tmStreamBytes = tmTotalBytes = 0;
 }
 
+// ---- equal blocks once ------------------------------------------------------------------------------------------
+// the pairs of the tick groups and of the track index are distances, so a part of the song that comes again is the same bytes again, and with it whole
+// blocks of 256 pairs. each has an anchor that says where its pairs are, so all that are equal can have the same ones
+typedef struct { const uint8_t* data; const char* pos; size_t stride; int64_t bytes, blocks; uint64_t* hash; } ShareWork;
+static inline int64_t share_pos(const ShareWork* w, int64_t b) { return b < w->blocks ? *(const int64_t*)(w->pos + (size_t)b * w->stride) : w->bytes; }
+static void share_hash(void* ctx, int part, int parts)
+{
+    const ShareWork* w = ctx;
+    for (int64_t b = parallel_from(w->blocks, part, parts), end = parallel_from(w->blocks, part + 1, parts); b < end; b++)
+    {
+        const int64_t from = share_pos(w, b), bytes = share_pos(w, b + 1) - from;
+        const uint8_t* p = w->data + from;
+        uint64_t h = (uint64_t)bytes, x;
+        for (int64_t i = 0; i < bytes; i += 8)
+        {
+            x = 0;
+            memcpy(&x, p + i, (size_t)(bytes - i < 8 ? bytes - i : 8));
+            h = (h ^ x) * 0x9E3779B97F4A7C15ull;
+            h ^= h >> 32;
+        }
+        w->hash[b] = h;
+    }
+}
+
+// pos: the first of the anchors' positions in data, stride: the bytes from one to the next. returns how many bytes of data are left
+static int64_t share_blocks(uint8_t* data, int64_t bytes, void* pos, size_t stride, int64_t blocks)
+{
+    int64_t size = 1;
+    while (size < blocks * 2) size *= 2;
+    ShareWork w = {data, pos, stride, bytes, blocks, malloc((size_t)blocks * sizeof(uint64_t))};
+    int64_t* table = calloc((size_t)size, sizeof(int64_t)); // block + 1 by hash
+    int32_t* length = malloc((size_t)blocks * sizeof(int32_t));
+    int64_t left = bytes;
+    if (w.hash && table && length) // without the memory for it all just stays as it is
+    {
+        parallel_run((int)(blocks < parallel_max() ? blocks : parallel_max()), share_hash, &w);
+        left = 0;
+        for (int64_t b = 0; b < blocks; b++) // what is kept moves to the front, never past what is still to be read
+        {
+            const int64_t from = share_pos(&w, b), n = share_pos(&w, b + 1) - from;
+            int64_t to = -1;
+            length[b] = (int32_t)n;
+            int64_t s = (int64_t)(w.hash[b] & (uint64_t)(size - 1));
+            for (; table[s] && to < 0; s = (s + 1) & (size - 1))
+            {
+                const int64_t other = table[s] - 1;
+                if (w.hash[other] == w.hash[b] && length[other] == n && memcmp(data + share_pos(&w, other), data + from, (size_t)n) == 0) to = share_pos(&w, other);
+            }
+            if (to < 0)
+            {
+                table[s] = b + 1;
+                to = left;
+                if (to != from) memmove(data + to, data + from, (size_t)n);
+                left += n;
+            }
+            *(int64_t*)((char*)pos + (size_t)b * stride) = to;
+        }
+    }
+    free(w.hash);
+    free(table);
+    free(length);
+    return left;
+}
+
+void Tables_Share(void)
+{
+    if (tmStream && tmBlocks > 1)
+    {
+        tmStreamBytes = share_blocks(tmStream, tmStreamBytes, tmAnchorPos, sizeof(*tmAnchorPos), tmBlocks);
+        uint8_t* fits = realloc(tmStream, (size_t)tmStreamBytes + PAIR_MAX);
+        if (fits) tmStream = fits;
+    }
+    if (trackGroups.data && trackGroups.count > TG_ANCHOR)
+    {
+        trackGroups.bytes = share_blocks(trackGroups.data, trackGroups.bytes, &trackGroups.anchors[0].pos, sizeof(TrackAnchor), (trackGroups.count + TG_ANCHOR - 1) / TG_ANCHOR);
+        uint8_t* fits = realloc(trackGroups.data, (size_t)trackGroups.bytes + PAIR_MAX);
+        if (fits) trackGroups.data = fits;
+    }
+}
+
 int Timing_Present(void) { return tmStream != NULL; }
 
 int64_t Timing_Bytes(void)

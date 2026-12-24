@@ -140,7 +140,8 @@ static inline __attribute__((always_inline)) const uint8_t* ev_head(const uint8_
 // the track index: one entry per (tick, track) group, in event order, covering eventArr back to back: a pair of the track, as the
 // distance from the one of the entry before it (zigzag: 0, -1, 1, -2 .. are 0, 1, 2, 3 ..), and the size of the group in bytes, less 1. a
 // group can be in several pieces with an entry each. every TG_ANCHOR-th entry has an anchor for random access, and its track is the
-// distance from 0
+// distance from 0. what is between two anchors is only there once when it is the same in several places, so data is not in order: at every anchor the
+// reading goes on where that says. the pairs of the tick groups are kept in the same way
 #define TG_ANCHOR 256
 typedef struct
 {
@@ -154,6 +155,7 @@ typedef struct
     int64_t count;      // number of entries
     int64_t bytes;      // of data
 } TrackGroupArr;
+extern TrackGroupArr trackGroups;
 
 // reads the index: it is at entry i, whose group is of track and ends at end
 typedef struct
@@ -165,9 +167,13 @@ typedef struct
 
 static inline void tg_next(TrackCursor* c)
 {
+    if (__builtin_expect((++c->i & (TG_ANCHOR - 1)) == 0, 0))
+    {
+        c->p = trackGroups.data + trackGroups.anchors[c->i / TG_ANCHOR].pos;
+        c->track = 0;
+    }
     uint64_t z, size;
     c->p = pair_get(c->p, &z, &size);
-    if ((++c->i & (TG_ANCHOR - 1)) == 0) c->track = 0;
     c->track += (uint32_t)(z >> 1) ^ (0u - (uint32_t)(z & 1));
     c->end += (int64_t)size + 1;
 }
@@ -272,7 +278,6 @@ typedef struct
 
 extern uint64_t* noteAnchor; // noteAnchor[k]: note ons before tick group k * NOTE_ANCHOR_STRIDE
 extern uint8_t* eventArr;
-extern TrackGroupArr trackGroups;
 extern SysExEvent* sysexArr;
 extern TempoEvent* tempoArr;
 extern TimeSigEvent* timesigArr;
@@ -291,6 +296,8 @@ extern uint8_t trackPalette[256][3]; // new ones for every file. (track % 16) <<
 int64_t Notes_Before(int64_t idx);
 // the note ons in [p, end), which has to be whole runs. the merge fills noteAnchor with it
 int64_t Notes_Count(const uint8_t* p, const uint8_t* end);
+// keeps what is the same in the tick groups and in the track index only once, when both are finished
+void Tables_Share(void);
 void Timing_Free(void);
 int Timing_Present(void);
 int64_t Timing_Bytes(void);                               // what the packed groups take
