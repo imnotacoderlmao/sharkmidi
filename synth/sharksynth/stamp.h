@@ -1403,6 +1403,7 @@ static int stampTakeNote(int key, int channelIdx, int velocity, float noteGain, 
     const uint32_t *held = audioEngine.song->held;
     int open = held && end.sec >= NOTE_OPEN_SEC;
     if ((!open && sec > STAMP_MAX_SEC) || advanceSamples > 1.5 || !stampFollows(ch)) return 0;
+    if (ch->gain <= 1e-6f) return 0; /* a stamp would stay silent when the channel is turned up */
     if (sec < 1.f / RATE) sec = 1.f / RATE;
     int length = open ? 0 : (int)(sec * RATE + 0.5f);
     float usual = stampUsualSec[key][channelIdx];

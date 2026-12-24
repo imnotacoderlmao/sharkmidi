@@ -25,7 +25,7 @@ BUILTIN     := $(call to_lower,$(builtin_synth))
 
 IS_MINGW := $(findstring mingw,$(shell $(CC) -dumpmachine))$(findstring w64,$(shell $(CC) -dumpmachine))
 
-CFLAGS  := -Wall -Wextra -ffunction-sections -fdata-sections
+CFLAGS  := -Wall -Wextra -ffunction-sections -fdata-sections -pthread
 LDFLAGS := -pthread -lm
 
 ifeq ($(IS_DEBUG),true)

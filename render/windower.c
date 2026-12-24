@@ -11,6 +11,7 @@
 #include "../third_party/conmidi_digit_formatter.h"
 #include "text_renderer.h"
 #include <GLFW/glfw3.h>
+#include <pthread.h>
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>

@@ -105,6 +105,9 @@ static inline float computeSlotPriority(VoiceSlot *slot) {
     if (slot->isReleasing) {
         level *= 0.25f;
     }
+    if (audioEngine.channels[slot->channel & 15].gain <= 1e-6f) {
+        level *= 1e-3f; /* not heard now */
+    }
     return level * (1.f + 1.f / (1.f + (float)age * (1.f / 240.f)));
 }
 
@@ -455,8 +458,13 @@ static int triggerNoteVoice(int key, int channelIdx, int velocity, NoteEnd end, 
     if (presetIdx < 0 || presetIdx >= audioEngine.numPresets) {
         return 0;
     }
-    if (audioEngine.channels[channelIdx].gain <= 1e-6f) {
-        return 0; /* muted by CC7/CC11 = 0 */
+    /* CC7/CC11 = 0: it may be turned up while the note is held, so it plays, but it takes no one's place */
+    int muted = audioEngine.channels[channelIdx].gain <= 1e-6f;
+    if (muted && (audioEngine.keyRings[key].count >= audioEngine.layers || !audioEngine.freeVoiceTop[key])) {
+        reclaimKeyVoices(key);
+        if (audioEngine.keyRings[key].count >= audioEngine.layers || !audioEngine.freeVoiceTop[key]) {
+            return 1; /* not 0, that would strike another note of the key again */
+        }
     }
 
     float velAmp = velocityCurve(velocity);
