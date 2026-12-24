@@ -327,9 +327,9 @@ static void back_columns(Decoder* d, int row, int n, int after, int fresh)
 {
     if (!d->back) d->back = (BackPlace*)calloc(1, sizeof(BackPlace));
     if (!d->back) grid_oom();
+    gk_room(d, gkBlocks); // also when it goes on: the column before can be of another thread, that found channels this one has not seen
     if (fresh)
     {
-        gk_room(d, gkBlocks);
         if (d->extra) memset(d->extra, 0, (size_t)d->blocks * 128 * sizeof(uint32_t));
         d->column = 0;
     }
