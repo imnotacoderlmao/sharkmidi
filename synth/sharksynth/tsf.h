@@ -958,7 +958,7 @@ static int tsf_load_presets(tsf* res, struct tsf_hydra *hydra, unsigned int font
 }
 
 /* Silent samples kept after the sample data: the SIMD kernels read a few samples past the position they interpolate. */
-#define TSF_SAMPLE_PADDING 32
+#define TSF_SAMPLE_PADDING 64 /* tsf_lanes_interp reads up to 48 past the end of a sample that does not loop */
 #ifdef STB_VORBIS_INCLUDE_STB_VORBIS_H
 static int tsf_decode_ogg(const tsf_u8 *pSmpl, const tsf_u8 *pSmplEnd, float** pRes, tsf_u32* pResNum, tsf_u32* pResMax, tsf_u32 resInitial)
 {

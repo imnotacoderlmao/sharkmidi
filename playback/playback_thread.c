@@ -103,7 +103,6 @@ static void wait_for_next_tick(int64_t due)
 void clock_start(void)
 {
     now = get_time();
-    __atomic_store(&last, &now, __ATOMIC_RELEASE);
     bpm = 120.0;
     tick = 0.0;
     current_clock = 0;
@@ -112,6 +111,7 @@ void clock_start(void)
     atomic_store(&pending_skip, 0);
     PUT(unsent, INT64_MAX);
     line_put(0.0, 0.0);
+    __atomic_store(&last, &now, __ATOMIC_RELEASE); // after the line, clock_visual counts on that
     lineMoved = 1; // it stands until the first look at the clock
 }
 
