@@ -461,7 +461,7 @@ static void setupVoicePool(void) {
     int layers = audioEngine.layers;
     if (layers < 1) layers = 1;
     if (layers > MAXL) layers = MAXL;
-    audioEngine.layers = layers;
+    audioEngine.layers = audioEngine.layersNow = layers;
 
     audioEngine.regionsPerSlot = buildPresetCache(sf, layers);
 

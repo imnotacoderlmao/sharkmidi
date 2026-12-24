@@ -3,16 +3,10 @@
 // part of grid.h: columns for when there are too many events to go over them all. at some millions of notes per second nearly no note is
 // ever seen, so a column is read backwards from its end instead: a note off is for the next note on of its slot that comes, and a note on
 // that has none is the one on top of its key. then the key is done, and its events are not looked at anymore. what is left when all events
-// of the column were read is as in the column before
+// of the column were read is as in the column before, or when its note ended, what is under it
 //
-// the bytes of the keys that are not done are searched 64 at a time, so what is not looked at costs nearly nothing. and it is all found in
-// the events as they are, there is nothing to be stored for it
-//
-// it is what a decoder that went over all events gets, but for: a note that comes out again when the ones over it end is only found when it
-// started not long ago, and a key where a lot happens in a column but nothing sounds at its end is given up at some point
-#define BACK_FIRST (2 << 20)    // bytes to look at before the first column, when nothing is known
-#define BACK_MORE (32 << 10)    // and before any other, for what comes out again
-#define BACK_EVENTS 96          // of a key in a column until it is given up
+// the bytes of the keys that are not done are searched 64 at a time, so what is not looked at costs nearly nothing. and it never goes back
+// further than the last mark of under.h, which knows what sounds there. so it is what a decoder that went over all events gets
 #define BACK_THROUGH (1.0f / 64.0f) // with transparency a key is done when no more than this is seen of what is under its notes
 
 // a bit per key: bit key >> 4 of byte key & 15. the first bytes 64 at a time from at down that have a key of want: returns where they start,
@@ -70,6 +64,8 @@ struct BackPlace
     int64_t tickOff[TIMING_BLOCK + 1], tick[TIMING_BLOCK];
     int64_t from, end[TG_ANCHOR];   // the groups are back to back
     uint32_t track[TG_ANCHOR];
+    int64_t underOn[128];           // the last note of under.h of every key: where its note on is + 1, and what it is
+    GridOpen under[128];
 };
 
 static int64_t back_tick(BackPlace* b, int64_t off)
@@ -141,6 +137,30 @@ static int back_group(BackPlace* b, int64_t off)
     return lo;
 }
 
+static BackPlace* back_place(Decoder* d)
+{
+    if (!d->back) d->back = (BackPlace*)calloc(1, sizeof(BackPlace));
+    if (!d->back) grid_oom();
+    return d->back;
+}
+
+static GridOpen under_open(Decoder* d, const UnderNote* u, uint32_t key)
+{
+    BackPlace* b = back_place(d);
+    if (b->underOn[key] != u->on + 1)
+    {
+        const int g = back_group(b, u->on);
+        const uint8_t* base = ev_base(&d->reader, b->from, b->end[g]);
+        int64_t head = u->on;
+        while (!(base[head] & 0x80)) head--;
+        uint32_t st, velocity;
+        ev_head(base + head, &st, &velocity);
+        b->under[key] = (GridOpen){gk_block(d, b->track[g], st & 0x0F) * 128 + key, (uint32_t)back_tick(b, u->on), 1 << 8 | velocity};
+        b->underOn[key] = u->on + 1;
+    }
+    return b->under[key];
+}
+
 // the notes started before a place, about: exact at the start of every block of ticks
 static uint64_t back_notes(int64_t off)
 {
@@ -160,7 +180,6 @@ typedef struct
 {
     uint8_t want[16];               // keys that are not done
     int left;                       // how many
-    int events[128];
     float through[128], sum[128][3], part[128][2];
 } BackKeys;
 
@@ -190,8 +209,27 @@ static void back_under(BackKeys* b, GridCell* cell, GridSlots* slot, uint32_t ke
     slot->place[i] = place;
 }
 
-// note offs of a slot that have not found their note, in extra: the column << 16 | how many
-static inline uint32_t back_ends(const Decoder* d, uint32_t slot) { return d->extra[slot] >> 16 == d->column ? d->extra[slot] & 0xFFFF : 0; }
+// the next note of a key down from the top
+static inline void back_note(BackKeys* b, GridCell* cell, GridSlots* slots, uint32_t key, GridOpen o)
+{
+    if (!gridTransparency)
+    {
+        cell_note(&cell[key], &slots[key], 0, o, 1.0f);
+        memcpy(cell[key].color, gridPalette[cell[key].id[0] >> 24], 3);
+        back_done(b, key);
+        return;
+    }
+    const float part = (float)((o.place & 0x7F) + 1) / 128.0f;
+    const uint8_t* c = gridPalette[gkInfo[o.slot >> 7].color];
+    back_under(b, &cell[key], &slots[key], key, cell_id(o), o.slot, o.place, part);
+    for (int i = 0; i < 3; i++) b->sum[key][i] += b->through[key] * part * (float)c[i];
+    b->through[key] *= 1.0f - part;
+    if (b->through[key] < BACK_THROUGH) back_done(b, key);
+}
+
+// note offs of a slot that have not found their note, in extra: the column << 20 | how many
+#define BACK_COLUMNS 0xFFF
+static inline uint32_t back_ends(const Decoder* d, uint32_t slot) { return d->extra[slot] >> 20 == d->column ? d->extra[slot] & 0xFFFFF : 0; }
 
 // the events in [stop, pos) from the last to the first
 static void back_read(Decoder* d, BackKeys* b, GridCell* cell, GridSlots* slots, int64_t pos, int64_t stop)
@@ -240,14 +278,9 @@ static void back_read(Decoder* d, BackKeys* b, GridCell* cell, GridSlots* slots,
                 }
                 if (kind == 0 || q < first) continue; // not a note, or the third byte
                 const uint32_t slot = slot0 + key, ends = back_ends(d, slot);
-                if (++b->events[key] > BACK_EVENTS)
-                {
-                    back_done(b, key);
-                    continue;
-                }
                 if (kind == 1)
                 {
-                    d->extra[slot] = d->column << 16 | MIN(ends + 1, 0xFFFF);
+                    d->extra[slot] = d->column << 20 | MIN(ends + 1, 0xFFFFF);
                     continue;
                 }
                 if (ends)
@@ -255,20 +288,7 @@ static void back_read(Decoder* d, BackKeys* b, GridCell* cell, GridSlots* slots,
                     d->extra[slot]--;
                     continue;
                 }
-                const GridOpen o = {slot, (uint32_t)back_tick(place, q), 1 << 8 | velocity};
-                if (!gridTransparency)
-                {
-                    cell_note(&cell[key], &slots[key], 0, o, 1.0f);
-                    memcpy(cell[key].color, gridPalette[cell[key].id[0] >> 24], 3);
-                    back_done(b, key);
-                    continue;
-                }
-                const float part = (float)(velocity + 1) / 128.0f;
-                const uint8_t* c = gridPalette[gkInfo[slot >> 7].color];
-                back_under(b, &cell[key], &slots[key], key, cell_id(o), slot, o.place, part);
-                for (int i = 0; i < 3; i++) b->sum[key][i] += b->through[key] * part * (float)c[i];
-                b->through[key] *= 1.0f - part;
-                if (b->through[key] < BACK_THROUGH) back_done(b, key);
+                back_note(b, cell, slots, key, (GridOpen){slot, (uint32_t)back_tick(place, q), 1 << 8 | velocity});
             }
             pos = MAX(at, from);
         }
@@ -286,13 +306,13 @@ static void back_column(Decoder* d, int row, int64_t right, int last, int64_t le
     b.left = 128;
     for (int k = 0; k < 128; k++) b.through[k] = 1.0f;
     memset(cell, 0, 128 * sizeof(GridCell));
-    if (++d->column > 0xFFFF)
+    if (++d->column > BACK_COLUMNS)
     {
         memset(d->extra, 0, (size_t)d->blocks * 128 * sizeof(uint32_t));
         d->column = 1;
     }
-    int64_t more = right - BACK_FIRST;
-    if (last >= 0)
+    const int64_t mark = unMark[under_mark(right)], end = right;
+    if (last >= 0 && mark < left)
     {
         back_read(d, &b, cell, slots, right, left);
         const GridCell* old = gcCell + (size_t)last * 128;
@@ -311,9 +331,13 @@ static void back_column(Decoder* d, int row, int64_t right, int last, int64_t le
             for (int i = 0; i < 3; i++) b.sum[k][i] += b.through[k] * (float)old[k].color[i];
         }
         right = left;
-        more = left - BACK_MORE;
     }
-    back_read(d, &b, cell, slots, right, MAX(0, more));
+    back_read(d, &b, cell, slots, right, mark);
+    for (uint32_t k = 0; k < 128 && b.left > 0; k++)
+    {
+        const UnderNote* u = back_wants(&b, k) ? under_note(mark, k, end) : NULL;
+        if (u) back_note(&b, cell, slots, k, under_open(d, u, k));
+    }
     if (!gridTransparency) return;
     for (int k = 0; k < 128; k++)
     {
@@ -325,8 +349,7 @@ static void back_column(Decoder* d, int row, int64_t right, int last, int64_t le
 // the n columns from row on. after: the one before row is there. fresh: d did something else before
 static void back_columns(Decoder* d, int row, int n, int after, int fresh)
 {
-    if (!d->back) d->back = (BackPlace*)calloc(1, sizeof(BackPlace));
-    if (!d->back) grid_oom();
+    back_place(d);
     gk_room(d, gkBlocks); // also when it goes on: the column before can be of another thread, that found channels this one has not seen
     if (fresh)
     {

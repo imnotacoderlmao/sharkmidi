@@ -31,37 +31,6 @@
 static pthread_mutex_t apiLock = PTHREAD_MUTEX_INITIALIZER; // starting, stopping and loading, one at a time. sending does not wait for it
 
 // ---- settings, see settings.h ----
-// written when there is no file yet. everything is commented out: what is not changed keeps following the defaults
-static const char firstSettings[] =
-    "# sharksynth settings. they are read at synth start. not live. re-init the synth to apply changes you change something here.\n"
-    "# remove the # in front of a line to use it\n"
-    "\n"
-    "# soundfonts, .sf2 or .sfz. there can be several of these lines, the first font with an instrument plays it\n"
-    "# WITHOUT ONE THERE IS NO SOUND\n"
-#if defined(_WIN32) || defined(_WIN64)
-    "#font = C:\\soundfonts\\piano.sf2\n"
-#else
-    "#font = ~/soundfonts/piano.sf2\n"
-#endif
-    "\n"
-    "# notes that can sound at once per key, 1 to 1024\n"
-    "#layers = 32\n"
-    "\n"
-    "# milliseconds of sound made in advance, 11 to 170. more if it stutters\n"
-    "#buffer = 21\n"
-    "\n"
-    "# 0 to 4\n"
-    "#volume = 1\n"
-    "\n"
-    "# reverb and chorus, 1 or 0\n"
-    "#effects = 1\n"
-    "\n"
-    "# piles of notes on a key are played as one sound instead of voice by voice, so that none are cut off. 1 or 0\n"
-    "#stamps = 1\n"
-    "\n"
-    "# single frequencies that get far too loud (notes repeated hundreds of times a second) are turned down by themselves, not the whole mix with them. 1 or 0\n"
-    "#adaptive = 0\n";
-
 // makes the folder of a file, and the ones it is in
 static void make_folder(const char* file)
 {
@@ -84,16 +53,9 @@ static void make_folder(const char* file)
 static int write_first_settings(const char* path)
 {
     make_folder(path);
-    // x: never over a file that is there
-#if defined(_WIN32) || defined(_WIN64)
-    wchar_t wide[4096];
-    FILE* f = MultiByteToWideChar(CP_UTF8, 0, path, -1, wide, 4096) ? _wfopen(wide, L"wx") : NULL;
-#else
-    FILE* f = fopen(path, "wx");
-#endif
-    if (!f) return 0;
-    const int ok = fputs(firstSettings, f) >= 0;
-    return fclose(f) == 0 && ok;
+    char text[4096];
+    settings_text(text, sizeof(text), settingsHead, ~0u);
+    return settings_write(path, "wx", text); // x: never over a file that is there
 }
 
 static void load_settings(void)
@@ -141,7 +103,7 @@ static void set_volume(void) { audioSettings.volume = settings_volume() * master
 
 static void engine_stop(void)
 {
-    atomic_store(&live.running, 0);
+    atomic_store(&liveIn.running, 0);
     AudioOut_Close();
     if (audioEngine.engineThread) postAudioCommand((AudioCommand){ .type = AUDIO_CMD_SF, .ptr = NULL }, 1);
     audioStop();
@@ -184,7 +146,7 @@ static int engine_start(void)
     use_fonts();
     postAudioCommand((AudioCommand){ .type = AUDIO_CMD_SEEK }, 0);
     postAudioCommand((AudioCommand){ .type = AUDIO_CMD_PLAY, .argA = 1 }, 1);
-    atomic_store(&live.running, 1);
+    atomic_store(&liveIn.running, 1);
     return 1;
 }
 
@@ -206,7 +168,7 @@ EXPORT Bool CALL IsKDMAPIAvailable(void) { return 1; }
 EXPORT Bool CALL InitializeKDMAPIStream(void)
 {
     pthread_mutex_lock(&apiLock);
-    const int ok = atomic_load(&live.running) || engine_start();
+    const int ok = atomic_load(&liveIn.running) || engine_start();
     pthread_mutex_unlock(&apiLock);
     return ok;
 }
@@ -214,7 +176,7 @@ EXPORT Bool CALL InitializeKDMAPIStream(void)
 EXPORT Bool CALL TerminateKDMAPIStream(void)
 {
     pthread_mutex_lock(&apiLock);
-    if (atomic_load(&live.running)) engine_stop();
+    if (atomic_load(&liveIn.running)) engine_stop();
     pthread_mutex_unlock(&apiLock);
     return 1;
 }
@@ -334,7 +296,7 @@ EXPORT void CALL LoadCustomSoundFontsList(const void* directory)
         path[n] = 0;
     }
     pthread_mutex_lock(&apiLock);
-    if (atomic_load(&live.running))
+    if (atomic_load(&liveIn.running))
     {
         clear_fonts();
         if (font_is(path)) add_font("", path); else read_font_list(path);

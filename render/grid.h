@@ -8,6 +8,7 @@
 #include "../misc/console.h"
 #include "../parse/midistorage.h"
 #include "../parse/parallel.h"
+#include "../parse/parser.h"
 // the picture of notes that are all in their own rows (no pitch bend) is 128 lanes, and a lane shows one colour in every column of
 // pixels. so the picture is a grid of columns x 128 cells, and this is the decoder that makes it straight from the events, a
 // column at a time. it keeps no notes: a note that does not sound in the middle of any column leaves no trace, which in a dense
@@ -56,6 +57,7 @@ typedef struct
     TrackCursor group;          // the entry of the track index that is next
     EvReader reader;
     uint64_t notes;             // notes started
+    int64_t since;              // the notes from this tick on are in the lists, what sounds from before is in under.h
     BackPlace* back;            // backwards.h
     uint32_t column;            // the same: numbers the columns, for extra
     // per key the notes that started, oldest first. nothing is taken out when a note ends, that is only looked at when a column is
@@ -234,15 +236,17 @@ static void grid_forget(void)
 
 static inline int64_t offset_after(int64_t tick) { return Timing_OffsetAt(Timing_FindTick(tick + 1)); } // where the events after tick start
 
+#include "under.h"
 // ---- the walk over the events --------------------------------------------------------------------------------------------
 static void walk_seek(Decoder* d, int64_t tick)
 {
+    d->since = tick;
     Timing_Seek(&d->time, Timing_FindTick(tick));
     if (trackGroups.count > 0 && d->time.idx < activetickcount) tg_seek(&d->group, &trackGroups, d->time.off);
 }
 
-// what sounds at a tick is not stored anywhere. a decoder that can't go on from where it is starts with silence some bytes of events
-// before the view, and only a note that started before that is not seen. at millions of ticks per second every frame is many views after
+// a decoder that can't go on from where it is starts with silence some bytes of events before the view. of the notes that started before that
+// it only sees the ones in under.h, without transparency those are all that can be seen and it needs none of this. at millions of ticks per second every frame is many views after
 // the one before, those look back less than a single jump (a seek), and the first view that is not a jump anymore is made again
 #ifndef JUMP_BYTES
 #define JUMP_BYTES (2 << 20)
@@ -250,20 +254,26 @@ static void walk_seek(Decoder* d, int64_t tick)
 #endif
 static int walkJumps; // the frames before were jumps: 1 one, 2 more
 
-// the tick to start at to know what sounds at tick, or nearly (again)
-static int64_t walk_back(int64_t tick, int again)
+// the tick of the last mark before off. a decoder has to start at one, to know all that started since
+static int64_t walk_mark(int64_t off)
 {
-    const int64_t from = Timing_OffsetAt(Timing_FindTick(tick)) - (again ? JUMP_BYTES_AGAIN : JUMP_BYTES);
-    int64_t lo = 0, hi = tmBlocks; // the last block that starts at or before from
+    off = unMark[under_mark(off)];
+    int64_t lo = 0, hi = tmBlocks; // the last block that starts at or before it
     while (hi - lo > 1)
     {
         const int64_t mid = lo + (hi - lo) / 2;
-        if (tmAnchorOff[mid] <= from) lo = mid; else hi = mid;
+        if (tmAnchorOff[mid] <= off) lo = mid; else hi = mid;
     }
     TimingCursor c;
     Timing_Seek(&c, lo << TIMING_BLOCK_SHIFT);
-    while (c.off < from) Timing_Next(&c);
-    return MIN(c.tick, tick);
+    while (c.off < off) Timing_Next(&c);
+    return c.tick;
+}
+
+// the tick to start at to know what sounds at tick, or nearly (again)
+static int64_t walk_back(int64_t tick, int again)
+{
+    return MIN(tick, walk_mark(Timing_OffsetAt(Timing_FindTick(tick)) - (again ? JUMP_BYTES_AGAIN : JUMP_BYTES)));
 }
 
 // for a view that starts after all that d has seen: the tick to start again at, -1 when it is as good to just go on. the events between
@@ -300,6 +310,9 @@ static inline __attribute__((always_inline)) void walk_to(Decoder* d, int64_t up
         }
     }
 }
+
+// one of the notes of under.h as if it was in a list, see backwards.h. it can move the slots
+static GridOpen under_open(Decoder* d, const UnderNote* u, uint32_t key);
 
 // ---- the columns --------------------------------------------------------------------------------------------------------
 // a ring of gcW columns, the same as the texture has. a column shows what sounds at its tick, the last one before its middle
@@ -353,7 +366,7 @@ static inline void cell_note(GridCell* cell, GridSlots* slot, int i, GridOpen o,
 }
 
 // a cell with transparency: the notes of the key over each other, the newest on top. a note lets through what its velocity leaves
-static void cell_blend(Decoder* d, GridCell* cell, GridSlots* slot, uint32_t key, int n)
+static void cell_blend(Decoder* d, GridCell* cell, GridSlots* slot, uint32_t key, int n, const UnderNote* u)
 {
     float sum[3] = {0}, through = 1.0f, best[2] = {0};
     GridOpen note[2] = {{0, 0, 0}, {0, 0, 0}};
@@ -371,6 +384,18 @@ static void cell_blend(Decoder* d, GridCell* cell, GridSlots* slot, uint32_t key
     }
     while (++i < n) go_done(d, d->open[key][i]);
     if (ended > 16) go_clean(d, key);
+    if (u && through > 1.0f / 256.0f)
+    {
+        const GridOpen o = under_open(d, u, key);
+        if (o.start < d->since) // not in the list
+        {
+            const float part = through * (float)((o.place & 0x7F) + 1) / 128.0f;
+            const uint8_t* c = gridPalette[gkInfo[o.slot >> 7].color];
+            for (int k = 0; k < 3; k++) sum[k] += part * (float)c[k];
+            if (part > best[0]) { best[1] = best[0]; note[1] = note[0]; best[0] = part; note[0] = o; }
+            else if (part > best[1]) { best[1] = part; note[1] = o; }
+        }
+    }
     for (int k = 0; k < 3; k++) cell->color[k] = (uint8_t)(sum[k] + 0.5f);
     for (int k = 0; k < 2; k++)
         if (best[k] > 0.0f) cell_note(cell, slot, k, note[k], best[k]);
@@ -380,19 +405,22 @@ static void col_write(Decoder* d, int row, int64_t tick)
 {
     GridCell* cell = gcCell + (size_t)row * 128;
     GridSlots* slot = gcSlot + (size_t)row * 128;
+    const int64_t mark = unMark[under_mark(d->time.off)];
     for (int k = 0; k < 128; k++)
     {
         int n = d->count[k];
         while (n > 0 && !go_alive(d, d->open[k][n - 1])) n--; // the ended ones on top are of no use anymore
         d->count[k] = n;
         cell[k] = (GridCell){0};
-        if (n == 0 || tick >= maxTick) continue;
+        if (tick >= maxTick) continue;
+        const UnderNote* u = n == 0 || (gridTransparency && d->since > 0) ? under_note(mark, (uint32_t)k, d->time.off) : NULL;
+        if (n == 0 && !u) continue;
         if (gridTransparency)
         {
-            cell_blend(d, &cell[k], &slot[k], (uint32_t)k, n);
+            cell_blend(d, &cell[k], &slot[k], (uint32_t)k, n, u);
             continue;
         }
-        const GridOpen o = d->open[k][n - 1];
+        const GridOpen o = n > 0 ? d->open[k][n - 1] : under_open(d, u, (uint32_t)k);
         cell_note(&cell[k], &slot[k], 0, o, 1.0f);
         memcpy(cell[k].color, gridPalette[cell[k].id[0] >> 24], 3);
     }
@@ -451,7 +479,6 @@ static void decode_columns(Decoder* d, int row, int n)
 }
 
 #define GRID_AT(c) ((row + (c)) % gcW)
-#include "../parse/parser.h"
 // ---- a big view by several threads ----------------------------------------------------------------------------------------
 // after a zoom or a seek all columns are new, and in a dense file that is millions of events. the columns are cut in parts of about as many
 // events. what sounds at the start of a part is worked out first: a quick pass finds what each part starts, and how much it ends of what
@@ -536,6 +563,7 @@ static void parts_decode(void* ctx, int i, int parts)
     Decoder* d = w->part[i];
     d->notes = 0;
     walk_seek(d, gcTick[GRID_AT(first[i] - 1)] + 1);
+    d->since = grid.since; // it was given what sounds
     decode_columns(d, GRID_AT(first[i]), first[i + 1] - first[i]);
 }
 

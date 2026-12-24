@@ -460,9 +460,9 @@ static int triggerNoteVoice(int key, int channelIdx, int velocity, NoteEnd end, 
     }
     /* CC7/CC11 = 0: it may be turned up while the note is held, so it plays, but it takes no one's place */
     int muted = audioEngine.channels[channelIdx].gain <= 1e-6f;
-    if (muted && (audioEngine.keyRings[key].count >= audioEngine.layers || !audioEngine.freeVoiceTop[key])) {
+    if (muted && (audioEngine.keyRings[key].count >= audioEngine.layersNow || !audioEngine.freeVoiceTop[key])) {
         reclaimKeyVoices(key);
-        if (audioEngine.keyRings[key].count >= audioEngine.layers || !audioEngine.freeVoiceTop[key]) {
+        if (audioEngine.keyRings[key].count >= audioEngine.layersNow || !audioEngine.freeVoiceTop[key]) {
             return 1; /* not 0, that would strike another note of the key again */
         }
     }
@@ -495,7 +495,7 @@ static int triggerNoteVoice(int key, int channelIdx, int velocity, NoteEnd end, 
         reclaimKeyVoices(key);
     }
 
-    if (ring->count >= audioEngine.layers || audioEngine.freeVoiceTop[key] < need) {
+    if (ring->count >= audioEngine.layersNow || audioEngine.freeVoiceTop[key] < need) {
         if (ring->count == 0) {
             return 0;
         }
@@ -580,12 +580,12 @@ static void findExclusiveNotes(void) {
         uint32_t i = audioEngine.nextNoteIndex[key], end = track->len - i > CUT_SCAN ? i + CUT_SCAN : track->len;
         for (; any && i < end && audioEngine.numCuts < MAX_CUTS; i++) {
             const Note *note = noteCursorAt(&audioNoteCursors[key], track, i);
-            if (note->startSec >= audioEngine.blockEventLimit) {
+            if (note->at >= audioEngine.blockNoteLimit) {
                 break;
             }
             int ch = noteChannel(note);
             if (classes[ch] && noteVelocity(note) > audioSettings.minVelocity) {
-                double offset = ceil((note->startSec - audioEngine.blockStartPos) * RATE / audioEngine.blockSpeed);
+                double offset = ceil(note->at * (double)RATE / audioEngine.blockSpeed);
                 audioEngine.cuts[audioEngine.numCuts].clock = audioEngine.sampleClock + (offset > 0.0 ? (long long)offset : 0);
                 audioEngine.cuts[audioEngine.numCuts].exclusive = classes[ch];
                 audioEngine.cuts[audioEngine.numCuts++].channel = (uint8_t)ch;
@@ -752,7 +752,7 @@ static void kickVoiceSlot(int key, VoiceSlot *slot, int offset, float amp) {
 
 /* The end of a note; the next one of its channel and key if it is open */
 static inline NoteEnd takeNoteEnd(const Note *note, uint32_t *started) {
-    NoteEnd end = { noteEndSec(note), 0 };
+    NoteEnd end = { noteEndSec(note, audioEngine.blockStartPos), 0 };
     if (end.sec >= NOTE_OPEN_SEC) {
         end.order = started[noteChannel(note)]++;
     }
@@ -919,7 +919,7 @@ static void stampsToVoices(int key) {
                 continue;
             }
         }
-        int room = ch->allSoundOff ? 0 : audioEngine.layers - ring->count;
+        int room = ch->allSoundOff ? 0 : audioEngine.layersNow - ring->count;
         float all = 0.f, kept = 0.f;
         for (int i = k->openHead[c], note = 0; note < n; i = k->open[i].next) {
             const StampOpen *o = &k->open[i];
@@ -931,7 +931,7 @@ static void stampsToVoices(int key) {
         float louder = kept > 0.f ? fminf(sqrtf(all / kept), GMAX) : 1.f;
         for (int note = 0; note < n; note++) {
             int started = 0;
-            if (note >= n - room && ring->count < audioEngine.layers) {
+            if (note >= n - room && ring->count < audioEngine.layersNow) {
                 const StampOpen *o = &k->open[k->openHead[c]];
                 VoiceSlot slot = { .endSec = NOTE_OPEN_SEC, .order = o->order, .startAmp = velocityCurve(o->velocity) * o->gain * louder, .startClock = o->clock, .kickBlock = -1, .channel = (uint8_t)c };
                 newSlotTag(key, &slot);
@@ -949,18 +949,64 @@ static void stampsToVoices(int key) {
     }
 }
 
-/* Walk notes on `key` before blockEventLimit with bounded absolute-clock bucket coalescing. */
+/* The governor, off unless it is switched on: when rendering takes nearly as long as there is time, the keys get by with fewer layers until it is over.
+ * What is given up are the least important notes of the fullest keys. After every block, load: part of its time that rendering took */
+static atomic_int governorEnabled;
+static void layersForLoad(float load) {
+    if (!atomic_load_explicit(&governorEnabled, memory_order_relaxed)) {
+        audioEngine.layersNow = audioEngine.layers;
+        audioEngine.loadLately = 0.f;
+        audioEngine.easyBlocks = 0;
+        return;
+    }
+    audioEngine.loadLately += (load - audioEngine.loadLately) * (load > audioEngine.loadLately ? 0.5f : 0.1f);
+    float lately = audioEngine.loadLately;
+    if (lately > LAYERS_LOAD_MAX) {
+        int fullest = 0;
+        for (int key = 0; key < 128; key++) {
+            fullest = audioEngine.keyRings[key].count > fullest ? audioEngine.keyRings[key].count : fullest;
+        }
+        float keep = fmaxf(LAYERS_LOAD_AIM / lately, 0.7f);
+        int least = audioEngine.layers < LAYERS_LEAST ? audioEngine.layers : LAYERS_LEAST;
+        int fewer = (int)((fullest < audioEngine.layersNow ? fullest : audioEngine.layersNow) * keep);
+        audioEngine.layersNow = fewer > least ? fewer : least;
+        audioEngine.loadLately = lately * keep; /* what it will be like with that */
+        audioEngine.easyBlocks = 0;
+    } else if (lately > LAYERS_LOAD_EASY) {
+        audioEngine.easyBlocks = 0;
+    } else if (audioEngine.layersNow < audioEngine.layers && ++audioEngine.easyBlocks > LAYERS_WAIT) {
+        int more = audioEngine.layersNow + 1 + audioEngine.layersNow / 64;
+        audioEngine.layersNow = more < audioEngine.layers ? more : audioEngine.layers;
+    }
+}
+
+/* There may be fewer layers than in the last block */
+static void keyFitLayers(int key) {
+    KeyVoiceRing *ring = &audioEngine.keyRings[key];
+    if (ring->count <= audioEngine.layersNow || audioEngine.layersNow == audioEngine.layers) {
+        return;
+    }
+    keyRingEnsureHeap(ring);
+    while (ring->count > audioEngine.layersNow) {
+        int pick = ring->heap[0];
+        slotQuickFadeAt(&ring->slots[pick], 0, TAIL_MAX);
+        keyRingSwapRemove(ring, pick);
+    }
+    ring->heapBlock = -1;
+}
+
+/* Walk the notes on `key` that are in the block with bounded absolute-clock bucket coalescing. */
 static void advanceKeyNotes(int key) {
     const KeyTrack *keyTrack = &audioEngine.song->keys[key];
     NoteCursor *cursor = &audioNoteCursors[key];
-    double limitSec = audioEngine.blockEventLimit;
+    double limitSec = audioEngine.blockNoteLimit;
     uint32_t i = audioEngine.nextNoteIndex[key];
 
     resetKeyBlockQueues(key);
     uint32_t started[16];
     memcpy(started, audioEngine.openStarted[key], sizeof started);
     for (uint32_t n = 0; n < keyTrack->len; n++) {
-        audioEngine.openStarted[key][noteChannel(&keyTrack->notes[n])] += noteEndSec(&keyTrack->notes[n]) >= NOTE_OPEN_SEC;
+        audioEngine.openStarted[key][noteChannel(&keyTrack->notes[n])] += noteOpen(&keyTrack->notes[n]);
     }
     if (audioEngine.soundFont && audioEngine.voicesPerKey) {
         stampsToVoices(key);
@@ -969,20 +1015,21 @@ static void advanceKeyNotes(int key) {
         }
         endOpenNotes(key);
         fuseQuietReleasedSlots(key);
+        keyFitLayers(key);
     }
 
     int trigsLeft = MAX_KEY_TRIGS;
     double bucketSec = (double)BUCKET_SAMP * audioEngine.blockSpeed / RATE;
 
-    while (i < keyTrack->len && noteCursorAt(cursor, keyTrack, i)->startSec < limitSec) {
+    while (i < keyTrack->len && noteCursorAt(cursor, keyTrack, i)->at < limitSec) {
         const Note *firstNote = noteCursorAt(cursor, keyTrack, i);
-        double firstOffset = (firstNote->startSec - audioEngine.blockStartPos) * RATE / audioEngine.blockSpeed;
+        double firstOffset = firstNote->at * (double)RATE / audioEngine.blockSpeed;
 
         /* Fast path: when the next note is at least KMIN samples away, emit exact onset. */
         if (trigsLeft > 0) {
             const Note *nextNote = (i + 1 < keyTrack->len) ? noteCursorAt(cursor, keyTrack, i + 1) : NULL;
-            int farEnough = !nextNote || nextNote->startSec >= limitSec ||
-                            (nextNote->startSec - firstNote->startSec) * RATE / audioEngine.blockSpeed >= KMIN;
+            int farEnough = noteCount(firstNote) == 1 && (!nextNote || nextNote->at >= limitSec ||
+                            ((double)nextNote->at - firstNote->at) * RATE / audioEngine.blockSpeed >= KMIN);
             if (farEnough) {
                 i++;
                 int vel = noteVelocity(firstNote);
@@ -1003,12 +1050,12 @@ static void advanceKeyNotes(int key) {
         long long abs0 = audioEngine.sampleClock + (firstOffset <= 0.0 ? 0 : (long long)firstOffset);
         long long bucketIdx = abs0 / KMIN;
         double bucketEnd = (double)((bucketIdx + 1) * KMIN - audioEngine.sampleClock)
-                               * audioEngine.blockSpeed / RATE + audioEngine.blockStartPos;
+                               * audioEngine.blockSpeed / RATE;
         if (bucketEnd > limitSec) {
             bucketEnd = limitSec;
         }
-        if (bucketEnd <= firstNote->startSec) {
-            bucketEnd = firstNote->startSec + bucketSec * 0.1;
+        if (bucketEnd <= firstNote->at) {
+            bucketEnd = firstNote->at + bucketSec * 0.1;
         }
 
         double sumSq = 0.0;
@@ -1020,9 +1067,13 @@ static void advanceKeyNotes(int key) {
         double onsetOffset = firstOffset;
         int hasPitched = 0;
 
-        for (; i < keyTrack->len && noteCursorAt(cursor, keyTrack, i)->startSec < bucketEnd; i++) {
-            scanned++;
+        for (; i < keyTrack->len && noteCursorAt(cursor, keyTrack, i)->at < bucketEnd; i++) {
             const Note *note = noteCursorAt(cursor, keyTrack, i);
+            int same = noteCount(note);
+            if (same > BUCKET_SCAN_CAP - scanned) {
+                same = BUCKET_SCAN_CAP - scanned;
+            }
+            scanned += same;
             int vel = noteVelocity(note);
             int ch = noteChannel(note);
             float endSec = takeNoteEnd(note, started).sec;
@@ -1033,11 +1084,11 @@ static void advanceKeyNotes(int key) {
 
             float vn = velocityCurve(vel);
             if (!hasPitched) {
-                onsetOffset = (note->startSec - audioEngine.blockStartPos) * RATE / audioEngine.blockSpeed;
+                onsetOffset = note->at * (double)RATE / audioEngine.blockSpeed;
                 maxCh = ch;
                 hasPitched = 1;
             }
-            sumSq += (double)vn * vn;
+            sumSq += (double)vn * vn * same;
             if (vel > maxVel) {
                 maxVel = vel;
                 maxCh = ch;
@@ -1045,7 +1096,7 @@ static void advanceKeyNotes(int key) {
             if (endSec > maxEnd) {
                 maxEnd = endSec;
             }
-            count++;
+            count += same;
 
             if (sumSq >= GMAX2 || scanned >= BUCKET_SCAN_CAP) {
                 uint32_t jumpIdx = findKeyStartIndex(cursor, keyTrack, (float)bucketEnd);
@@ -1076,7 +1127,7 @@ static void advanceKeyNotes(int key) {
         if (audioEngine.numCuts) {
             applyExclusiveNotes(key);
         }
-        tendKeySlots(key, limitSec, 0);
+        tendKeySlots(key, audioEngine.blockEventLimit, 0);
         reclaimKeyVoices(key); /* here rather than in renderAllVoices, so that it runs in parallel too */
         audioEngine.keyReclaimed[key] = 1;
     }
@@ -1123,6 +1174,7 @@ static void advanceSongBlock(int frames) {
     double eventLimit = audioEngine.blockStartPos + (frames - 1) * audioEngine.blockSpeed / RATE;
     audioEngine.blockEndPos = endPos;
     audioEngine.blockEventLimit = (float)eventLimit;
+    audioEngine.blockNoteLimit = (frames - 1) * audioEngine.blockSpeed / RATE;
 
     applyMidiEventsUpTo(eventLimit);
 
@@ -1138,10 +1190,10 @@ static void advanceSongBlock(int frames) {
         soundingKeys += audioEngine.activeVoiceCount[key] > 0 || stamps.keys[key].live;
         const KeyTrack *kt = &audioEngine.song->keys[key];
         uint32_t nextIdx = audioEngine.nextNoteIndex[key];
-        int hasEvents = (nextIdx < kt->len && noteCursorAt(&audioNoteCursors[key], kt, nextIdx)->startSec < audioEngine.blockEventLimit);
+        int hasEvents = (nextIdx < kt->len && noteCursorAt(&audioNoteCursors[key], kt, nextIdx)->at < audioEngine.blockNoteLimit);
         if (hasEvents) {
             audioEngine.ingestKeys[audioEngine.numIngestKeys++] = key;
-            if (nextIdx + 16 < kt->len && noteCursorAt(&audioNoteCursors[key], kt, nextIdx + 16)->startSec < audioEngine.blockEventLimit) {
+            if (nextIdx + 16 < kt->len && noteCursorAt(&audioNoteCursors[key], kt, nextIdx + 16)->at < audioEngine.blockNoteLimit) {
                 needParallel = 1;
             }
         } else {

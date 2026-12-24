@@ -20,21 +20,29 @@ fn() { awk -v head="$2" 'index($0, head) == 1 { on = 1; n++ } on { print } on &&
 sed 's/^    } while ((seq & 1).*/&\n    SAW_LINE;/' "$D/clock.raw" > "$D/clock.inc"
 grep -q SAW_LINE "$D/clock.inc" || { echo "clock_visual has changed, its loop does not end as it did"; exit 2; }
 {
-    one $L 'typedef struct { double time; uint32_t message; _Atomic uint32_t turn; } LiveEvent;' && echo 'static struct {' && one $L '    LiveEvent* queue;' &&
-    one $L '    _Atomic uint32_t written, taken;' && one $L '    _Atomic int running;' && echo '} live;' &&
-    fn $L 'static void live_push(' && fn $L 'static void liveSend('
-} > "$D/live.inc" || { tail -1 "$D/live.inc"; exit 2; }
+    one $L 'typedef struct LiveQueue' > /dev/null && one $L '} liveIn;' > /dev/null && one $L 'static __thread LiveQueue* liveMine;' > /dev/null &&
+    sed -n '/^typedef struct LiveQueue/,/^static __thread LiveQueue\* liveMine;/p' $L | sed 's/_Alignas(64) //'
+} > "$D/queue.inc" || { tail -1 "$D/queue.inc"; exit 2; }
 {
-    one $L 'for (const uint32_t end = i + LIVE_QUEUE; i != end; i++)' && echo '    {' && one $L 'const LiveEvent* e = &live.queue[i & (LIVE_QUEUE - 1)];' &&
-    one $L 'if (atomic_load_explicit(&e->turn, memory_order_acquire) != i + 1 || e->time >= to) break;' && echo '        TAKE;' && echo '    }' &&
-    one $L 'atomic_store_explicit(&live.taken, i, memory_order_release);'
+    one $L 'static void live_give_back(' && fn $L '__attribute__((noinline, cold)) static LiveQueue* live_queue_get(' &&
+    fn $L '__attribute__((noinline, cold)) static int live_wait(' && fn $L 'static inline void live_push(' && fn $L 'static inline void liveSend(' &&
+    fn $L 'static inline int32_t live_age('
+} > "$D/live.raw" || { tail -1 "$D/live.raw"; exit 2; }
+# the memory of a new queue comes from new_queue in check_threads.c
+sed -e 's/char\* room = calloc(1, sizeof(\*q) + 64);/q = new_queue();/' -e '/feed_need(/d' -e '/q = (LiveQueue\*)(room/d' -e '/q->events = calloc(/d' "$D/live.raw" > "$D/live.inc"
+grep -q 'new_queue()' "$D/live.inc" && ! grep -q 'calloc\|room +' "$D/live.inc" || { echo "live_queue_get has changed, it does not get its memory as it did"; exit 2; }
+# the loop of live_make_slice, TAKE is in place of what it does with an event
+{
+    one $L '    LiveQueue* active[LIVE_MERGE];' > /dev/null && one $L '            const float at = ' > /dev/null && one $L '        atomic_store_explicit(&q->taken, i, memory_order_release);' > /dev/null &&
+    awk '/^    LiveQueue\* active\[LIVE_MERGE\];/ { on = 1 } /^            const float at = / { print "            TAKE;\n        }"; on = 0 }
+         /^        atomic_store_explicit\(&q->taken, i, memory_order_release\);/ { on = 1 } on { print } on && /^    }$/ && ++n == 2 { exit }' $L
 } > "$D/take.inc" || { tail -1 "$D/take.inc"; exit 2; }
 cp tools/check_threads.c "$D/"
 
 run() # name, what it is about, flags
 {
     name=$1; about=$2; shift 2
-    timeout "${LIMIT:-100}" "$GENMC" --rc11 --unroll=5 --disable-estimation -- -ffp-contract=off -I"$D" "$@" "$D/check_threads.c" > "$D/$name.txt" 2>&1
+    timeout "${LIMIT:-100}" "$GENMC" --rc11 --unroll=6 --disable-estimation -- -ffp-contract=off -I"$D" "$@" "$D/check_threads.c" > "$D/$name.txt" 2>&1
     code=$?
     n=$(sed -n 's/.*complete executions explored: *//p' "$D/$name.txt")
     if [ $code = 0 ] && [ "${n:-0}" -gt 0 ]; then echo "right    $about ($n orders)"
@@ -44,9 +52,10 @@ run() # name, what it is about, flags
 rm -f "$D/bad"
 run clock "clock: the screen sees whole lines, never older than the last look at the clock" -DCLOCK &
 run start "clock: the same while clock_start is at work" -DCLOCK_START &
-run live "live: two threads send into a full queue, nothing is lost or mixed up" -DLIVE &
-run wrap "live: the same when the numbers of the events wrap" -DLIVE -DFROM=0xFFFFFFFEu &
-run stop "live: somebody still sends while the synth is stopped" -DSTOP &
+run full "live: a thread sends into its full queue, nothing is lost or mixed up" -DLIVE -DSENDS0=3 -DSENDS1=0 &
+run two "live: the same with both sending at once, or one after the other in the same queue" -DLIVE &
+run wrap "live: the same when the numbers of the events wrap" -DLIVE -DWRAP &
+run stop "live: somebody still sends while the synth is stopped" -DSTOP -DSENDS0=3 &
 wait
 if [ -e "$D/bad" ]; then exit 1; fi
 [ -n "$KEEP" ] || rm -r "$D"

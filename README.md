@@ -20,7 +20,7 @@ drop .sf2 / .sfz files into the window like midis, or add them after the other a
 
 the builtin synth can also be used by other players: `make sharksynth` makes it a library with the functions of KDMAPI, `build/sharksynth/libOmniMIDI.so` (`OmniMIDI.dll` with MinGW). it has that name because players look for it. put it where they do: next to the player on windows, on linux for example with `LD_LIBRARY_PATH=(folder of the library) player`
 
-the first start makes `~/.config/sharksynth/sharksynth.conf` (`%APPDATA%\sharksynth\sharksynth.conf` on windows). there is no sound until a soundfont is in there. sharkmidi reads the same file at its start and again with `q` (`buffer` only at the start), but does not make one. fonts that are given after the other arguments are used instead of the ones in there, and without any KDMAPI plays. `SHARKSYNTH_CONF` in the environment can name another file. what can be set:
+the first start makes `~/.config/sharksynth/sharksynth.conf` (`%APPDATA%\sharksynth\sharksynth.conf` on windows). there is no sound until a soundfont is in there. sharkmidi reads the same file at its start and again with `q` (`buffer` only at the start), but does not make one. settings that are missing in there, because they are new or were removed, are added at its end by both, commented out. fonts that are given after the other arguments are used instead of the ones in there, and without any KDMAPI plays. `SHARKSYNTH_CONF` in the environment can name another file. what can be set:
 
 ```
 # the first font with an instrument plays it
@@ -38,6 +38,8 @@ effects = 1
 stamps = 1
 # single frequencies that get far too loud (notes repeated hundreds of times a second) are turned down by themselves, not the whole mix with them. 0 when it is not set
 adaptive = 1
+# load governor: when the cpu can't keep up, fewer notes per key than `layers` until it can again. 0 when it is not set
+governor = 1
 ```
 
 ## Build Info

@@ -1337,7 +1337,7 @@ static float stampShare(int key, uint32_t hash) {
 
 /* The number of notes on a key from which on stamps take over: shortly before voices have to be stolen, or where stamps are faster */
 static int stampCrowd(void) {
-    int crowd = audioEngine.layers * 3 / 4;
+    int crowd = audioEngine.layersNow * 3 / 4;
     return crowd < STAMP_LEAST ? STAMP_LEAST : crowd > STAMP_PILE ? STAMP_PILE : crowd;
 }
 
@@ -1473,7 +1473,7 @@ static void stampChannelChanged(int ch) {
     for (int key = 0; key < 128 && !heard; key++) {
         const KeyTrack *track = &audioEngine.song->keys[key];
         uint32_t before = audioEngine.song->held[ch << 7 | key]; /* that includes the ones that start in this block */
-        for (uint32_t i = 0; i < track->len && before; i++) before -= noteChannel(&track->notes[i]) == ch && noteEndSec(&track->notes[i]) >= NOTE_OPEN_SEC;
+        for (uint32_t i = 0; i < track->len && before; i++) before -= noteChannel(&track->notes[i]) == ch && noteOpen(&track->notes[i]);
         heard = before != 0;
     }
     if (heard) stamps.changedAt[ch] = now ? now : 1;

@@ -1,12 +1,8 @@
 // fuzz_backwards: is render/backwards.h right? makes random midis, loads them with the real parser and compares every cell with a simple
 // model that keeps all notes, and that one with the decoder that goes forwards. no window, GPU or sound needed. see fuzz_backwards.sh
 //
-// backwards.h may miss a note in two cases, and those are only counted:
-//   gave up   more than BACK_EVENTS events of the key had to be looked at
-//   too old   the note started more than BACK_MORE bytes before the column (BACK_FIRST for the first one)
-//   passed on a column before missed it because of one of these, and nothing changed since
-// anything else is a bug: a note that is not there, the wrong one, or one that sounds and is missing for no such reason. a midi that finds one
-// is made as small as it gets and printed, and the seed makes it again
+// a note that is not there, the wrong one, or one that sounds and is missing is a bug. a midi that finds one is made as small as it gets and
+// printed, and the seed makes it again
 //
 // with transparency the columns are only nearly the same by design. the first column of a view has to be right but for what is under
 // BACK_THROUGH, for the others it is only counted how far off they are
@@ -274,15 +270,13 @@ static void model_make(const Case* c, int columns)
 static uint32_t note_id(int32_t i) { return i < 0 ? 0 : (note[i].channel & 0xFF) << 24 | (uint32_t)(note[i].tick % GRID_TICKS + 1); }
 
 // ---- the comparison ---------------------------------------------------------------------------------------------------------
-enum { SAME, GAVE_UP, TOO_OLD, PASSED_ON, BUG };
 static struct
 {
-    int64_t cells, sound, why[BUG], longest, forward;           // longest: columns in a row that a note was missing for
+    int64_t cells, sound, forward;
     int64_t blendFirst, blendSkipped, blendLater, blendOff[4];  // blendOff: off by more than 5, 16, 64, 128
 } total, quiet;
 
 typedef struct { int found, col, key; uint32_t want, got; char what[96]; } Bug;
-static int missing[128];        // how many columns in a row, of the one before
 
 static void bug(Bug* b, const char* what, int col, int key, uint32_t want, uint32_t got)
 {
@@ -294,7 +288,6 @@ static void bug(Bug* b, const char* what, int col, int key, uint32_t want, uint3
 // column col of the view, from row of the ring. first: backwards.h had no column before it
 static void check_column(const Case* c, int col, int row, int first, Bug* b)
 {
-    const int64_t right = viewRight[col], left = first ? 0 : viewRight[col - 1];
     for (int k = 0; k < 128; k++)
     {
         const GridCell* cell = &gcCell[(size_t)row * 128 + (size_t)k];
@@ -315,13 +308,12 @@ static void check_column(const Case* c, int col, int row, int first, Bug* b)
                 continue;
             }
             const int32_t deep = blend[at].deepest;
-            if (deep >= 0 && (before[at] - note[deep].nth > BACK_EVENTS || note[deep].off < right - BACK_FIRST)) { total.blendSkipped++; continue; }
+            if (deep >= 0 && note[deep].off < unMark[under_mark(viewRight[col])]) { total.blendSkipped++; continue; } // under.h has not all of them
             total.blendFirst++;
             if (off > 255.0f * BACK_THROUGH + 1.5f) bug(b, "wrong colour with transparency", col, k, note_id(t), cell->id[0]);
             continue;
         }
         const uint32_t want = note_id(t), got = cell->id[0];
-        int why = SAME;
         if (got == want)
         {
             if (t >= 0 && (gkInfo[slot->of[0] >> 7].channel != note[t].channel || (slot->of[0] & 127) != (uint32_t)k || (slot->place[0] & 127) != note[t].velocity))
@@ -329,21 +321,7 @@ static void check_column(const Case* c, int col, int row, int first, Bug* b)
             const uint8_t none[3] = {0};
             if (memcmp(cell->color, t >= 0 ? gridPalette[want >> 24] : none, 3)) bug(b, "the right id, but the wrong colour", col, k, want, got);
         }
-        else if (got) why = BUG; // it never has a reason to show the wrong one
-        else
-        {
-            const int looked = before[at] - note[t].nth, inColumn = first ? 0 : before[at] - before[at - 128];
-            if (first) why = looked > BACK_EVENTS ? GAVE_UP : note[t].off < right - BACK_FIRST ? TOO_OLD : BUG;
-            else if (note[t].off >= left) why = looked > BACK_EVENTS ? GAVE_UP : BUG;
-            else if (inColumn > BACK_EVENTS) why = GAVE_UP;
-            else if (missing[k]) why = PASSED_ON;
-            else if (top[at - 128] == t) why = BUG; // it was there, and is still on top
-            else why = looked > BACK_EVENTS ? GAVE_UP : note[t].off < left - BACK_MORE ? TOO_OLD : BUG;
-        }
-        if (why == BUG) bug(b, got == 0 ? "a note is missing" : want ? "the wrong note is on top" : "a note that does not sound", col, k, want, got);
-        else total.why[why]++;
-        missing[k] = why == SAME ? 0 : missing[k] + 1;
-        total.longest = MAX(total.longest, missing[k]);
+        else bug(b, got == 0 ? "a note is missing" : want ? "the wrong note is on top" : "a note that does not sound", col, k, want, got);
     }
 }
 
@@ -382,7 +360,7 @@ static Bug check_loaded(const Case* c)
         memcpy(gridPalette[i], color, 3);
     }
     model_make(c, c->total);
-    memset(missing, 0, sizeof(missing));
+    under_make();
 
     // forwards, all of it, against the model
     if (!c->transparency)
@@ -400,6 +378,25 @@ static Bug check_loaded(const Case* c)
                 total.forward++;
                 if (want != got) bug(&b, "forwards (not backwards.h) is not what the model has", col, k, want, got);
             }
+        }
+    }
+    // and from the start of the view, with silence, as grid_restart does
+    if (!c->transparency && !b.found)
+    {
+        for (int col = 0; col < c->total;)
+        {
+            const int n = MIN(col == 0 ? c->step0 : c->step, c->total - col), row = col % c->width;
+            for (int i = 0; i < n; i++) gcTick[(row + i) % c->width] = viewTick[col + i];
+            if (col == 0) { grid_silence(&grid); walk_seek(&grid, walk_mark(viewRight[0])); }
+            grid_decode(row, n);
+            for (int i = 0; i < n; i++)
+                for (int k = 0; k < 128; k++)
+                {
+                    const uint32_t want = note_id(top[(col + i) * 128 + k]), got = gcCell[(row + i) % c->width * 128 + k].id[0];
+                    total.forward++;
+                    if (want != got) bug(&b, "forwards from the middle is not what the model has", col + i, k, want, got);
+                }
+            col += n;
         }
     }
     if (b.found) return b;
@@ -420,7 +417,7 @@ static Bug check_loaded(const Case* c)
             col += n;
             continue;
         }
-        if (!fresh && c->wrapNumbers && grid.column < 0xFFF0) grid.column = 0xFFF0; // as after many columns
+        if (!fresh && c->wrapNumbers && grid.column < BACK_COLUMNS - 15) grid.column = BACK_COLUMNS - 15; // as after many columns
         const int parts = n < 256 || gkBlocks > 4096 ? 1 : MIN(parallel_max(), GRID_THREADS); // as grid_backwards
         grid_backwards(row, n, col > 0, fresh);
         fresh = 0;
@@ -445,6 +442,7 @@ static Bug check(const Case* c, uint64_t seed)
     Bug b = activetickcount > 0 && tmTotalBytes > 0 ? check_loaded(c) : (Bug){0};
     if (!b.found) check_find(&b);
     grid_forget();
+    under_free();
     UnloadMIDI();
     return b;
 }
@@ -552,12 +550,9 @@ int main(int argc, char** argv)
         free(c.ev);
     }
     unlink(path);
-    const int64_t missed = total.why[GAVE_UP] + total.why[TOO_OLD] + total.why[PASSED_ON];
     printf("\n%lld midis in %.1f s, the next seed is %llu. %d bug%s\n", (long long)done, get_time() - start, (unsigned long long)seed, bugs, bugs == 1 ? "" : "s");
     printf("backwards: %s cells", AddCommas(total.cells));
     printf(", %s with a note\n", AddCommas(total.sound));
-    printf("  missed as documented: %.4f%% of those (gave up %.4f%%, too old %.4f%%, passed on %.4f%%), for %lld columns in a row at most\n", percent(missed, total.sound),
-           percent(total.why[GAVE_UP], total.sound), percent(total.why[TOO_OLD], total.sound), percent(total.why[PASSED_ON], total.sound), (long long)total.longest);
     if (total.blendFirst + total.blendLater)
         printf("  transparency: %s cells of first columns checked. of the later ones %.3f%% are off by more than 5 of 255, %.3f%% 16, %.3f%% 64, %.3f%% 128\n",
                AddCommas(total.blendFirst), percent(total.blendOff[0], total.blendLater), percent(total.blendOff[1], total.blendLater),

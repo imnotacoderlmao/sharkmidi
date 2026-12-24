@@ -142,7 +142,7 @@ static int read_config(void) // with fontLock
     if (running)
     {
         settings_switches();
-        Console_NoteAs("switches", "stamps %s, adaptive %s", settings.stamps ? "on" : "off", settings.adaptive ? "on" : "off");
+        Console_NoteAs("switches", "stamps %s, adaptive %s, governor %s", settings.stamps ? "on" : "off", settings.adaptive ? "on" : "off", settings.governor ? "on" : "off");
     }
     int other = count != settings.numFonts;
     for (int i = 0; i < count; i++)

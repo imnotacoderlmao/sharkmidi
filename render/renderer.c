@@ -474,76 +474,12 @@ static int64_t column_tick(int c, int viewStart, int64_t originPx)
 // row i of the view the grid has now
 static inline int grid_row(int64_t i) { return (int)((gridEnd - gcW - gridBase + i) % gcW); }
 
-static inline int go_over(GridOpen a, GridOpen b) // a is on top of b
-{
-    if (a.start != b.start) return a.start > b.start;
-    const uint32_t ca = gkInfo[a.slot >> 7].channel, cb = gkInfo[b.slot >> 7].channel;
-    return ca != cb ? ca > cb : a.place > b.place;
-}
-
-// the decoder has to start again for a view that starts at tick t. what sounds there is in the column of the old view at t, if it has
-// one, and the notes that are covered there are in the columns after it, where they come out. those are put back and the decoder
-// goes on from that column. but a note that was covered all the time is not known, and its note off would end another one of its slot.
-// so when all that were found started not too long ago (walk_back) the decoder starts with silence before them, and then all is as it
-// should be. it does that too without a column at t, not after from
-#define GRID_HELD 16
+// the decoder has to start again for a view that starts at tick t: with silence at the last mark of under.h, what sounds there is in that. with
+// transparency not all of it is, so then it starts some time before that, and not after from
 static void grid_restart(int64_t t, int64_t from)
 {
-    static GridOpen held[128][GRID_HELD]; // per key, oldest first
-    int n[128] = {0};
-    int lo = 0, hi = gridValid ? gcW : 0;
-    while (lo < hi) // columns at or before t
-    {
-        const int mid = lo + (hi - lo) / 2;
-        if (gcTick[grid_row(mid)] <= t) lo = mid + 1; else hi = mid;
-    }
-    if (lo > 0)
-    {
-        int64_t oldest = from = gcTick[grid_row(lo - 1)];
-        const GridCell* prev = NULL;
-        for (int c = lo - 1; c < gcW; c++)
-        {
-            const int row = grid_row(c);
-            const GridCell* cell = gcCell + (size_t)row * 128;
-            for (int i = 0; i < 256; i++)
-            {
-                const int k = i >> 1, l = i & 1;
-                const uint32_t id = cell[k].id[l];
-                if (id == 0 || (prev && prev[k].id[l] == id) || n[k] == GRID_HELD) continue;
-                const int64_t start = cell_start(id, gcTick[row]);
-                if (start > from) continue;
-                const GridSlots* s = &gcSlot[(size_t)row * 128 + k];
-                const GridOpen o = {s->of[l], (uint32_t)start, s->place[l]};
-                int have = 0, at = n[k];
-                for (int j = 0; j < n[k]; j++) have |= held[k][j].slot == o.slot && held[k][j].place == o.place;
-                if (have) continue;
-                for (; at > 0 && go_over(held[k][at - 1], o); at--) held[k][at] = held[k][at - 1];
-                held[k][at] = o;
-                n[k]++;
-                oldest = MIN(oldest, start);
-            }
-            prev = cell;
-        }
-        const int64_t back = walk_back(from, 0);
-        if (oldest >= back)
-        {
-            memset(n, 0, sizeof(n));
-            from = back;
-        }
-        else
-            from++;
-    }
-    else if (from > 0)
-        from = MIN(from, walk_back(t, 0));
     grid_silence(&grid);
-    for (int k = 0; k < 128; k++)
-        for (int i = 0; i < n[k]; i++)
-        {
-            uint32_t* height = &grid.held[held[k][i].slot];
-            *height = MAX(*height, held[k][i].place >> 8);
-            go_push(&grid, (uint32_t)k, held[k][i]);
-        }
-    walk_seek(&grid, from);
+    walk_seek(&grid, EnableTransparency ? MIN(from, walk_back(t, 0)) : walk_mark(offset_after(t)));
     grid.notes = back_notes(grid.time.off);
 }
 
@@ -643,10 +579,17 @@ static void lit_send(uint32_t n)
 static void lit_upload(void)
 {
     uint32_t n = 0;
+    const int64_t off = atCursor.time.off, mark = unMark[under_mark(off)];
     for (uint32_t k = 0; k < 128; k++)
     {
         lit[k] = n;
         const int count = go_clean(&atCursor, k);
+        const UnderNote* u = under_note(mark, k, off);
+        if (u && count < LIT_KEY)
+        {
+            const GridOpen o = under_open(&atCursor, u, k);
+            if (o.start < atCursor.since) lit[LIT_W + n++] = cell_id(o); // the decoder has not seen it
+        }
         for (int i = MAX(0, count - LIT_KEY); i < count; i++)
             lit[LIT_W + n++] = cell_id(atCursor.open[k][i]);
     }
@@ -791,6 +734,7 @@ static void forget_file(void)
     isInitialized = 0;
     gridValid = notesValid = cursorValid = 0;
     grid_forget();
+    under_free();
     decoder_free(&atCursor);
     pitch_free();
 }
@@ -798,6 +742,7 @@ static void forget_file(void)
 void Renderer_InitForMIDI(void)
 {
     forget_file();
+    under_make();
     pitch_init();
     paletteUploadPending = 1;
     isInitialized = 1;

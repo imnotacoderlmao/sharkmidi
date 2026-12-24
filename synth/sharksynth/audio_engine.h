@@ -285,6 +285,7 @@ static int audioEngineThread(void *arg) {
 
         double load = (get_time() - renderStart) * RATE / BLOCK * 100.0;
         if (load > 10000.0) load = 10000.0; // the process was stopped for a while
+        layersForLoad(audioEngine.playing ? (float)(load * 0.01) : 0.f);
         int prevLoad = atomic_load(&audioEngine.statCpuLoad);
         atomic_store(&audioEngine.statCpuLoad, (int)(0.95 * prevLoad + 0.05 * load * LOAD_SCALE + 0.5));
     }

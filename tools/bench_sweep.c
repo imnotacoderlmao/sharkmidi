@@ -31,6 +31,7 @@ int main(int argc, char** argv)
     for (; i < argc; i++)
     {
         if (!LoadMIDI(argv[i])) continue;
+        under_make();
         grid_forget();
         double best = 1e9;
         for (int r = 0; r < reps; r++)

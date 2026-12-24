@@ -4,12 +4,16 @@
 // the synth wants to know when a note ends at the moment it starts, eventArr only has the note offs. so a thread of its own goes through
 // the events twice at the same time:
 //   the ahead pass   runs FEED_AHEAD seconds in front. it lists when each key of each channel is let go (offs), and copies the controller events
-//   the note pass    makes a slice for every block the synth will render: its notes sorted by key, each with the end the ahead pass has found
+//   the note pass    makes a slice for every block the synth will render: its notes sorted by key, each with the end the ahead pass has found. black midis
+//                    start hundreds of the same note at the same moment, these are put together (see Note)
 // the n-th note on of a channel and key ends at its n-th note off, so the offs are plain queues, and offs at the same moment are one entry.
 // a note that is longer than the ahead pass can see is "open": it goes on until a late off is delivered in the slice where it ends
 #ifndef SHARKSYNTH_FEED_H
 #define SHARKSYNTH_FEED_H
 #include "input.h"
+#ifdef __GLIBC__
+    #include <malloc.h>
+#endif
 #include "../../parse/midistorage.h"
 
 #define FEED_AHEAD 9.5              // seconds. stamps look 9 ahead (STAMP_LOOKAHEAD)
@@ -22,9 +26,12 @@
 
 // ---- the feeder ---------------------------------------------------------------------------------------------------------------
 typedef struct { float sec; uint32_t count; } FeedOff;
-typedef struct { FeedOff* data; uint32_t head, tail, cap; } FeedOffQueue; // head and tail only grow, cap is a power of two
+typedef struct FeedOffChunk { struct FeedOffChunk* next; FeedOff off[63]; } FeedOffChunk;
+typedef struct { FeedOffChunk *first, *last; uint32_t head, tail; } FeedOffQueue; // from head in the first chunk to tail in the last one. empty: no chunks
+#define FEED_CHUNKS 2048            // are allocated at once, 1 MB
+typedef struct FeedChunks { struct FeedChunks* next; FeedOffChunk chunks[FEED_CHUNKS]; } FeedChunks;
 
-typedef struct { TimingCursor at; EvReader reader; int segment; float sec; } FeedPass; // at: the group that comes next, sec: when
+typedef struct { TimingCursor at; EvReader reader; int segment; double sec; } FeedPass; // at: the group that comes next, sec: when
 
 // what a channel is set to, 255: not set
 typedef struct
@@ -69,6 +76,9 @@ static struct
     uint32_t openHeld[2048];    // ... and whose off was not delivered
     FeedOffQueue offs[2048];
     int64_t numOffs;
+    FeedOffChunk* spareChunks;
+    FeedChunks* chunks;         // all there are
+    struct { Note* notes; uint32_t num, cap; } keys[128]; // the notes of the slice that is made
     FeedLate* late;
     size_t lateHead, lateTail, lateCap;
     FeedState** states;
@@ -102,13 +112,13 @@ static void feed_pass_set(FeedPass* p, int64_t group)
     p->sec = INFINITY;
     if (p->at.tick == INT64_MAX) return;
     p->segment = feed_segment_at(p->at.tick);
-    p->sec = (float)feed_sec(&p->segment, p->at.tick);
+    p->sec = feed_sec(&p->segment, p->at.tick);
 }
 
 static inline void feed_pass_next(FeedPass* p)
 {
     Timing_Next(&p->at);
-    p->sec = p->at.tick == INT64_MAX ? INFINITY : (float)feed_sec(&p->segment, p->at.tick);
+    p->sec = p->at.tick == INT64_MAX ? INFINITY : feed_sec(&p->segment, p->at.tick);
 }
 
 // ---- controller events ----
@@ -261,25 +271,60 @@ static void feed_chase(const FeedState* s, float sec)
 }
 
 // ---- the ahead pass ----
+static FeedOffChunk* feed_chunk_new(void)
+{
+    if (!feed.spareChunks)
+    {
+        FeedChunks* c = malloc(sizeof(*c));
+        feed_need(c);
+        c->next = feed.chunks;
+        feed.chunks = c;
+        for (int i = 0; i < FEED_CHUNKS; i++) { c->chunks[i].next = feed.spareChunks; feed.spareChunks = &c->chunks[i]; }
+    }
+    FeedOffChunk* c = feed.spareChunks;
+    feed.spareChunks = c->next;
+    c->next = NULL;
+    return c;
+}
+
 static inline void feed_off_push(FeedOffQueue* q, float sec)
 {
-    if (q->head != q->tail)
+    if (q->last)
     {
-        FeedOff* last = &q->data[(q->tail - 1) & (q->cap - 1)];
+        FeedOff* last = &q->last->off[q->tail - 1];
         if (last->sec == sec) { last->count++; return; }
     }
-    if (q->tail - q->head == q->cap)
+    if (!q->last || q->tail == 63)
     {
-        const uint32_t cap = q->cap ? q->cap * 2 : 16;
-        FeedOff* data = malloc(cap * sizeof(*data));
-        feed_need(data);
-        const uint32_t n = q->tail - q->head;
-        for (uint32_t i = 0; i < n; i++) data[i] = q->data[(q->head + i) & (q->cap - 1)];
-        free(q->data);
-        *q = (FeedOffQueue){ data, 0, n, cap };
+        FeedOffChunk* c = feed_chunk_new();
+        if (q->last) q->last->next = c; else { q->first = c; q->head = 0; }
+        q->last = c;
+        q->tail = 0;
     }
-    q->data[q->tail++ & (q->cap - 1)] = (FeedOff){ sec, 1 };
+    q->last->off[q->tail++] = (FeedOff){ sec, 1 };
     feed.numOffs++;
+}
+
+// the first one is used up
+static inline void feed_off_pop(FeedOffQueue* q)
+{
+    feed.numOffs--;
+    FeedOffChunk* c = q->first;
+    if (++q->head < (c == q->last ? q->tail : 63)) return;
+    q->first = c->next;
+    q->head = 0;
+    if (!q->first) q->last = NULL;
+    c->next = feed.spareChunks;
+    feed.spareChunks = c;
+}
+
+static void feed_offs_clear(void)
+{
+    memset(feed.offs, 0, sizeof(feed.offs));
+    feed.numOffs = 0;
+    feed.spareChunks = NULL;
+    for (FeedChunks* c = feed.chunks; c; c = c->next)
+        for (int i = 0; i < FEED_CHUNKS; i++) { c->chunks[i].next = feed.spareChunks; feed.spareChunks = &c->chunks[i]; }
 }
 
 static void feed_late_push(float sec, uint32_t ck)
@@ -308,7 +353,7 @@ static void feed_ahead(double until)
     const int64_t begin = a->at.off;
     while (a->sec < until && a->at.off - begin < FEED_STEP)
     {
-        const float sec = a->sec;
+        const float sec = (float)a->sec; // good enough for the ends of notes, those are in ms
         for (; sysexArr[feed.sysex].tick <= a->at.tick; feed.sysex++)
             if (sysex_is_reset(sysexArr[feed.sysex].message, sysexArr[feed.sysex].size))
                 feed_event((float)feed_sec(&feed.sysexSegment, sysexArr[feed.sysex].tick), MIDI_EV_SYS_RESET, 0, 0, 0);
@@ -354,35 +399,21 @@ static inline double feed_slice_pos(int64_t index) { return feed.startSec + (dou
 static FeedSlice* feed_make_slice(void)
 {
     const double pos = feed_slice_pos(feed.sliceIndex++);
-    const float limit = feed_slice_limit(pos);
+    const double limit = pos + FEED_LIMIT;
     FeedPass* n = &feed.notes;
     FeedPass from = *n;
     while (n->sec < limit) feed_pass_next(n);
     const uint8_t* b = ev_base(&n->reader, from.at.off, n->at.off);
 
-    // how many notes each key has, and where they go
-    uint32_t count[128] = {0};
-    for (const uint8_t *p = b + from.at.off, *end = b + n->at.off; p < end;)
-    {
-        uint32_t st, third;
-        p = ev_head(p, &st, &third);
-        if ((st & 0xF0) == 0x90) do count[*p++]++; while (!(*p & 0x80));
-        else do p++; while (!(*p & 0x80));
-    }
-    uint32_t total = 0, put[128];
-    for (int key = 0; key < 128; key++) { put[key] = total; total += count[key]; }
-    FeedSlice* s = feed_slice_new(total);
-    memcpy(s->first, put, sizeof(put));
-    s->first[128] = total;
-    s->gen = feed.gen;
-    s->pos = pos;
-    s->evStart = input.evStart;
-
+    static uint32_t newest[2048]; // the last note of a channel and key in here, its number + 1
+    memset(newest, 0, sizeof(newest));
+    for (int key = 0; key < 128; key++) feed.keys[key].num = 0;
     float lastEnd = -1.f;
     uint32_t lastMs = 0;
-    while (from.at.idx < n->at.idx && total)
+    while (from.at.idx < n->at.idx)
     {
-        const float sec = from.sec;
+        const double sec = from.sec;
+        const float at = (float)(sec - pos);
         const uint8_t* p = b + from.at.off;
         feed_pass_next(&from);
         const uint8_t* end = b + from.at.off;
@@ -401,27 +432,52 @@ static FeedSlice* feed_make_slice(void)
                 const uint32_t key = *p++, ck = base | key;
                 FeedOffQueue* q = &feed.offs[ck];
                 uint32_t ms = NOTE_DURATION_MAX;
-                if (q->head != q->tail)
+                if (q->first)
                 {
-                    FeedOff* off = &q->data[q->head & (q->cap - 1)];
+                    FeedOff* off = &q->first->off[q->head];
                     if (off->sec != lastEnd)
                     {
                         lastEnd = off->sec;
-                        const float d = (lastEnd - sec) * 1000.f + 0.5f;
+                        const float d = (float)(lastEnd - sec) * 1000.f + 0.5f;
                         lastMs = d < 1.f ? 1 : d >= (float)(NOTE_DURATION_MAX - 1) ? NOTE_DURATION_MAX - 1 : (uint32_t)d;
                     }
                     ms = lastMs;
-                    if (!--off->count) { q->head++; feed.numOffs--; }
+                    if (!--off->count) feed_off_pop(q);
+                    Note* same = newest[ck] ? &feed.keys[key].notes[newest[ck] - 1] : NULL;
+                    if (same && same->at == at && ((same->meta ^ meta) & 0x0FFE0000u) == 0 && same->meta < 15u << 28 && (same->meta & NOTE_DURATION_MAX) != NOTE_DURATION_MAX)
+                    {
+                        const uint32_t longer = ms > (same->meta & NOTE_DURATION_MAX) ? ms - (same->meta & NOTE_DURATION_MAX) : 0;
+                        same->meta += (1u << 28) + longer;
+                        continue;
+                    }
                 }
                 else
                 {
                     feed.openAhead[ck]++;
                     feed.openHeld[ck]++;
                 }
-                s->notes[put[key]++] = (Note){ sec, meta | ms };
+                if (feed.keys[key].num == feed.keys[key].cap)
+                {
+                    feed.keys[key].cap = feed.keys[key].cap * 2 + 256;
+                    feed.keys[key].notes = realloc(feed.keys[key].notes, feed.keys[key].cap * sizeof(Note));
+                    feed_need(feed.keys[key].notes);
+                }
+                feed.keys[key].notes[feed.keys[key].num++] = (Note){ at, meta | ms };
+                newest[ck] = feed.keys[key].num;
             } while (!(*p & 0x80));
         }
     }
+
+    uint32_t total = 0, first[129];
+    for (int key = 0; key < 128; key++) { first[key] = total; total += feed.keys[key].num; }
+    first[128] = total;
+    FeedSlice* s = feed_slice_new(total);
+    memcpy(s->first, first, sizeof(first));
+    for (int key = 0; key < 128; key++)
+        if (feed.keys[key].num) memcpy(s->notes + first[key], feed.keys[key].notes, feed.keys[key].num * sizeof(Note));
+    s->gen = feed.gen;
+    s->pos = pos;
+    s->evStart = input.evStart;
 
     // open notes that end in here
     memset(s->lateFirst, 0, sizeof(s->lateFirst));
@@ -457,6 +513,23 @@ static FeedSlice* feed_make_slice(void)
 }
 
 // ---- the thread ----
+// what only a midi that plays needs. with the lock held
+static void feed_free(void)
+{
+    memset(feed.offs, 0, sizeof(feed.offs));
+    feed.numOffs = 0;
+    feed.spareChunks = NULL;
+    for (FeedChunks *c = feed.chunks, *next; c; c = next) { next = c->next; free(c); }
+    feed.chunks = NULL;
+    for (int key = 0; key < 128; key++) { free(feed.keys[key].notes); feed.keys[key].notes = NULL; feed.keys[key].cap = 0; }
+    for (FeedSlice *s = input.spare, *next; s; s = next) { next = s->next; free(s->notes); free(s); }
+    input.spare = NULL;
+    input.numSpare = 0;
+#ifdef __GLIBC__
+    malloc_trim(0); // it keeps what is freed otherwise
+#endif
+}
+
 static void feed_begin(int64_t tick)
 {
     static FeedState state;
@@ -469,8 +542,7 @@ static void feed_begin(int64_t tick)
     memset(feed.sounding, 0, sizeof(feed.sounding));
     memset(feed.openAhead, 0, sizeof(feed.openAhead));
     memset(feed.openHeld, 0, sizeof(feed.openHeld));
-    for (int i = 0; i < 2048; i++) feed.offs[i].head = feed.offs[i].tail = 0;
-    feed.numOffs = 0;
+    feed_offs_clear();
     feed.lateHead = feed.lateTail = 0;
     feed_pass_set(&feed.ahead, group);
     feed_pass_set(&feed.notes, group);
@@ -503,6 +575,7 @@ static int feed_thread(void* arg)
             {
                 ev_reader_free(&feed.ahead.reader);
                 ev_reader_free(&feed.notes.reader);
+                feed_free();
                 SDL_CondSignal(feed.idled);
                 continue;
             }
@@ -517,7 +590,7 @@ static int feed_thread(void* arg)
             continue;
         }
         const int room = feed.numSlices == 0 || (feed.numSlices < FEED_SLICES && feed.numNotes < FEED_NOTES);
-        const float limit = feed_slice_limit(feed_slice_pos(feed.sliceIndex));
+        const double limit = feed_slice_pos(feed.sliceIndex) + FEED_LIMIT;
         if (!room)
         {
             SDL_CondWait(feed.wake, input.lock);

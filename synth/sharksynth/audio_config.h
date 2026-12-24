@@ -103,6 +103,13 @@ typedef struct {
 #define TAIL_MIN_RENDER 12 /* below this gap, skip separate old-tail render */
 #define KMIN 4             /* notes closer than 4 samples (>12 kHz) are summed */
 #define KMAX (BLOCK / KMIN)
+#define LAYERS_LOAD_MAX 0.85f  /* rendering may take this part of the time, beyond there are fewer layers ... */
+#define LAYERS_LOAD_AIM 0.75f  /* ... so many that it takes this */
+#define LAYERS_LOAD_EASY 0.65f /* below, they come back, after LAYERS_WAIT such blocks */
+#ifndef LAYERS_WAIT
+#define LAYERS_WAIT 24
+#endif
+#define LAYERS_LEAST 64
 #define XMAX (BLOCK / KMIN)
 #define RMAX (2 * BLOCK / KMIN)
 #define RMIN 4             /* retriggers closer than RMIN fuse in power */
@@ -339,6 +346,9 @@ static struct {
     unsigned feedGen;
     unsigned epoch;
     int layers;
+    int layersNow;          /* fewer while rendering takes too long, if the governor is on: see layersForLoad */
+    float loadLately;
+    int easyBlocks;
     int regionsPerSlot;
     int voicesPerKey;
 
@@ -411,6 +421,7 @@ static struct {
     double blockSpeed;
     double blockEndPos;
     float blockEventLimit;
+    double blockNoteLimit;  /* the same from the start of the block */
 
     /* Lookahead peak limiter */
     float limDelay[LA][2];

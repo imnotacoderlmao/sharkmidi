@@ -1,6 +1,6 @@
 // check_threads: the parts where threads meet without a lock, for GenMC (https://github.com/MPI-SWS/genmc). it runs a small program in every order
 // the C memory model allows, also those this cpu never does. see check_threads.sh, which takes the functions out of the sources
-// (clock.inc, live.inc), so this is about the code as it is. the numbers with a point in it are whole ones here
+// (clock.inc, queue.inc, live.inc, take.inc), so this is about the code as it is. the numbers with a point in it are whole ones here
 #include <assert.h>
 #include <pthread.h>
 #include <stdatomic.h>
@@ -63,64 +63,95 @@ int main(void)
 }
 
 #else
-// ---- the queue of the synth as a library: live_push and the loop of live_make_slice in live.h ----------------------------------------
-#undef LIVE_QUEUE
+// ---- the queues of the synth as a library: live_queue_get, live_push and the loop of live_make_slice in live.h ------------------------
+#include <string.h>
 #define LIVE_QUEUE 2u // full is what is interesting
-#ifndef FROM
-#define FROM 0u     // the number of the first event. 0xFFFFFFFE: they wrap
-#endif
+#define LIVE_MERGE 4
+#define TO 100        // the end of the slice, everything that is sent is before it
 struct timespec { long tv_sec, tv_nsec; };
 static void nanosleep(const struct timespec* t, void* rest) { (void)t; (void)rest; }
-static double get_time(void) { return 0; }
+typedef int pthread_key_t;
+#define pthread_setspecific(key, queue) (void)0 // the senders below call live_give_back themselves
+static _Atomic uint32_t clockTick;
+#define LIVE_TICKS() (atomic_fetch_add(&clockTick, 1) + 1)
+#include "queue.inc"
+
+static LiveQueue pool[3]; // in place of calloc
+static _Atomic uint64_t poolEvents[3][LIVE_QUEUE];
+static _Atomic int poolUsed;
+static LiveQueue* new_queue(void)
+{
+    const int n = atomic_fetch_add(&poolUsed, 1);
+    assert(n < 3);
+    pool[n].events = poolEvents[n];
+    return &pool[n];
+}
 #include "live.inc"
 
 static int taken[2], all; // per sender the events so far
 #define TAKE do {                                                                                       \
-        const uint32_t who = e->message >> 8, n = e->message & 0xFF;                                    \
-        assert(e->time == 7 * (int64_t)e->message && "the time of another event");                      \
+        const uint32_t who = message >> 8, n = message & 0xFF;                                          \
+        assert(age == TO - (int32_t)n && "the time of another event");                                  \
         assert(n == (uint32_t)taken[who] + 1 && "an event is lost, there twice or in the wrong order"); \
         taken[who]++;                                                                                   \
         all++;                                                                                          \
     } while (0)
 static void take(void)
 {
-    const double to = INT64_MAX;
-    uint32_t i = atomic_load_explicit(&live.taken, memory_order_relaxed);
+    const uint64_t to = TO;
 #include "take.inc"
 }
 
+#ifndef SENDS0
+#define SENDS0 2
+#endif
+#ifndef SENDS1
+#define SENDS1 1
+#endif
 static void setup(void)
 {
-    live.queue = malloc(LIVE_QUEUE * sizeof(LiveEvent));
-    for (uint32_t i = 0; i < LIVE_QUEUE; i++) atomic_init(&live.queue[i].turn, FROM ? FROM + i - LIVE_QUEUE + 1 : 0); // as the round before left it
-    atomic_init(&live.written, FROM);
-    atomic_init(&live.taken, FROM);
-    atomic_init(&live.running, 1);
+    atomic_store(&liveIn.running, 1);
+#ifdef WRAP
+    // a queue somebody has given back, the numbers of its events are about to wrap
+    LiveQueue* q = new_queue();
+    q->put = 0xFFFFFFFFu;
+    q->room = q->put + LIVE_QUEUE;
+    atomic_init(&q->written, q->put);
+    atomic_init(&q->taken, q->put);
+    atomic_store(&liveIn.first, q);
+#endif
 }
 
 #ifdef STOP
-// somebody still sends while TerminateKDMAPIStream (engine_stop, liveFree) takes everything away
-static void* sender(void* arg) { liveSend(0x90); return arg; }
+// somebody still sends while TerminateKDMAPIStream stops everything: nobody makes room any more, and the sender has to come back all the same
+static void* sender(void* arg)
+{
+    for (int n = 0; n < SENDS0; n++) liveSend(0x90);
+    return arg;
+}
+static void* stop(void* arg)
+{
+    atomic_store(&liveIn.running, 0);
+    return arg;
+}
 int main(void)
 {
-    pthread_t a;
+    pthread_t a, b;
     setup();
     pthread_create(&a, NULL, sender, NULL);
-    atomic_store(&live.running, 0);
-    free(live.queue);
-    live.queue = NULL;
+    pthread_create(&b, NULL, stop, NULL);
     pthread_join(a, NULL);
+    pthread_join(b, NULL);
     return 0;
 }
 #else
-#ifndef SENDS0
-#define SENDS0 2
-#define SENDS1 2
-#endif
+// a sender that begins after the other one has ended gets its queue
 static void* sender(void* arg)
 {
     const uint32_t who = (uint32_t)(uintptr_t)arg, count = who ? SENDS1 : SENDS0;
-    for (uint32_t n = 1; n <= count; n++) live_push(7 * (int64_t)(who << 8 | n), who << 8 | n);
+    LiveQueue* q = live_queue_get();
+    for (uint32_t n = 1; n <= count; n++) live_push(q, n, who << 8 | n);
+    live_give_back(q);
     return arg;
 }
 static void* synth(void* arg)
@@ -142,7 +173,6 @@ int main(void)
     take(); // what is left
     take();
     assert(all == SENDS0 + SENDS1 && "an event is lost");
-    free(live.queue);
     return 0;
 }
 #endif

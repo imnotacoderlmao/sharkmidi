@@ -20,15 +20,18 @@
 #define NOTE_DURATION_MAX 0x1FFFFu
 #define NOTE_OPEN_SEC 1e9f
 
-// meta = duration (17 bits, milliseconds, NOTE_DURATION_MAX: open) | velocity (7 bits) << 17 | channel (4 bits) << 24
-typedef struct { float startSec; uint32_t meta; } Note;
+// at: seconds from the start of its block, up to a sample before it. so it is as exact after an hour as at the start of a song
+// meta = duration (17 bits, milliseconds, NOTE_DURATION_MAX: open) | velocity (7 bits) << 17 | channel (4 bits) << 24 | repeats (4 bits) << 28
+// repeats: how many more notes like this one start at the same moment. the duration is the one of the longest. open ones are always alone
+typedef struct { float at; uint32_t meta; } Note;
 
 static inline int noteVelocity(const Note* note) { return (int)((note->meta >> 17) & 127u); }
 static inline int noteChannel(const Note* note) { return (int)((note->meta >> 24) & 15u); }
-static inline float noteEndSec(const Note* note)
+static inline int noteCount(const Note* note) { return (int)(note->meta >> 28) + 1; }
+static inline int noteOpen(const Note* note) { return (note->meta & NOTE_DURATION_MAX) == NOTE_DURATION_MAX; }
+static inline float noteEndSec(const Note* note, double blockPos)
 {
-    const uint32_t ms = note->meta & NOTE_DURATION_MAX;
-    return ms == NOTE_DURATION_MAX ? NOTE_OPEN_SEC : note->startSec + (float)ms * 0.001f;
+    return noteOpen(note) ? NOTE_OPEN_SEC : (float)(blockPos + note->at + (note->meta & NOTE_DURATION_MAX) * 0.001);
 }
 
 // when a note ends. open ones are counted by channel and key: the n-th one to start is the n-th one to end
@@ -49,7 +52,7 @@ typedef struct
 typedef struct { char unused; } NoteCursor;
 static inline const Note* noteCursorAt(NoteCursor* cursor, const KeyTrack* key, uint32_t index) { (void)cursor; return &key->notes[index]; }
 
-// index of the first note starting at or after sec
+// index of the first note starting at or after sec, from the start of the block
 static inline uint32_t findKeyStartIndex(NoteCursor* cursor, const KeyTrack* key, float sec)
 {
     (void)cursor;
@@ -57,7 +60,7 @@ static inline uint32_t findKeyStartIndex(NoteCursor* cursor, const KeyTrack* key
     while (lo < hi)
     {
         const uint32_t mid = lo + (hi - lo) / 2;
-        if (key->notes[mid].startSec < sec) lo = mid + 1; else hi = mid;
+        if (key->notes[mid].at < sec) lo = mid + 1; else hi = mid;
     }
     return lo;
 }
@@ -174,7 +177,7 @@ static int sysex_is_reset(const uint8_t* m, int32_t n)
     return n >= 8 && m[0] == 0x43 && m[2] == 0x4C && m[3] == 0x00 && m[4] == 0x00 && m[5] == 0x7E && m[6] == 0x00;
 }
 
-static inline float feed_slice_limit(double pos) { return (float)(pos + (double)(BLOCK - 1) / RATE); } // blockEventLimit, see advanceSongBlock
+#define FEED_LIMIT ((double)(BLOCK - 1) / RATE) // seconds from the start of a block that belong to it, see advanceSongBlock. the last sample is in the next one
 
 static FeedSlice* feed_slice_new(uint32_t numNotes)
 {
@@ -183,7 +186,7 @@ static FeedSlice* feed_slice_new(uint32_t numNotes)
     if (s) { input.spare = s->next; input.numSpare--; }
     SDL_UnlockMutex(input.lock);
     if (!s) { s = calloc(1, sizeof(*s)); feed_need(s); }
-    if (s->capNotes < numNotes || s->capNotes / 8 > numNotes + 4096) // too small, or a waste
+    if (s->capNotes < numNotes || s->capNotes / 2 > numNotes + 4096) // too small, or a waste
     {
         free(s->notes);
         s->capNotes = numNotes + numNotes / 4 + 256;
