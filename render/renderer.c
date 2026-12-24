@@ -27,6 +27,7 @@ int fbWidth = 0, fbHeight = 0, enablepitchbendvisualizations = 0, stretchmeasure
 
 static GLuint emptyVAO, paletteTex;  // emptyVAO: for draws whose vertex shader makes the vertices
 static int paletteUploadPending = 0, isInitialized = 0;
+static pthread_mutex_t drawing = PTHREAD_MUTEX_INITIALIZER; // while a frame is made, and while what it needs changes. isInitialized changes only with it
 static Stretch stretch;      // the page being drawn, n is 0 when it is not stretched
 static int gridValid;        // the grid has the columns of the frame before
 static int notesValid;       // the bent notes are the ones of the frame before. at most one of the two is
@@ -731,12 +732,14 @@ void Renderer_Init(void)
 // nothing is kept of the file that was loaded. called from other threads than the one that draws, so no GL here
 static void forget_file(void)
 {
+    pthread_mutex_lock(&drawing); // a frame that is being made still reads all of it
     isInitialized = 0;
     gridValid = notesValid = cursorValid = 0;
     grid_forget();
     under_free();
     decoder_free(&atCursor);
     pitch_free();
+    pthread_mutex_unlock(&drawing);
 }
 
 void Renderer_InitForMIDI(void)
@@ -744,8 +747,10 @@ void Renderer_InitForMIDI(void)
     forget_file();
     under_make();
     pitch_init();
+    pthread_mutex_lock(&drawing);
     paletteUploadPending = 1;
     isInitialized = 1;
+    pthread_mutex_unlock(&drawing);
     Console_Note("renderer is ready");
 }
 
@@ -770,7 +775,7 @@ void Renderer_Dispose(void)
     glDeleteProgram(cursorShader);
 }
 
-void Renderer_Render(double now, int pad) // now: the tick of the cursor, it can be between two
+static void draw_frame(double now, int pad)
 {
     const int32_t tick = (int32_t)now;
     if (!midiloaded || !isInitialized || !Timing_Present() || fbWidth <= 0 || fbHeight <= 2 * pad) return;
@@ -839,4 +844,11 @@ void Renderer_Render(double now, int pad) // now: the tick of the cursor, it can
         grid_render(tick, pad);
     }
     draw_cursor(cursorX, yBottom, yTop);
+}
+
+void Renderer_Render(double now, int pad) // now: the tick of the cursor, it can be between two
+{
+    if (pthread_mutex_trylock(&drawing) != 0) return; // the file is changing right now, there is nothing to draw
+    draw_frame(now, pad);
+    pthread_mutex_unlock(&drawing);
 }

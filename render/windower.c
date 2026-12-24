@@ -31,6 +31,7 @@ static int load_midi(const char* file)
 {
     static pthread_mutex_t lock = PTHREAD_MUTEX_INITIALIZER;
     pthread_mutex_lock(&lock);
+    Renderer_ResetForUnload(); // no frame until all of the new file is there, LoadMIDI frees the old one and says it is done before the renderer is
     const int ok = !quitting && LoadMIDI(file) && !quitting;
     if (ok) Renderer_InitForMIDI();
     pthread_mutex_unlock(&lock);

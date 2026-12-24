@@ -407,7 +407,7 @@ static inline void byte_masks(const uint8_t* p, uint64_t* high, uint64_t* on, ui
 
 // the note ons in [p, end), which are whole runs: 64 bytes at a time, the bytes from the status of a note on to the next status that is
 // something else, without the statuses and the third bytes
-static int64_t count_note_ons(const uint8_t* p, const uint8_t* end)
+int64_t Notes_Count(const uint8_t* p, const uint8_t* end)
 {
     int64_t notes = 0;
     uint64_t inside = 0; // the byte before was in a run of note ons
@@ -433,42 +433,6 @@ static int64_t count_note_ons(const uint8_t* p, const uint8_t* end)
     return notes;
 }
 
-static void count_segments(void* ctx, int part, int parts)
-{
-    const int64_t segs = *(const int64_t*)ctx;
-    EvReader rd = {0};
-#ifdef ZSTD_EVENTS
-    rd.winBlocks = 8;
-#endif
-    for (int64_t k = parallel_from(segs, part, parts), end = parallel_from(segs, part + 1, parts); k < end; k++)
-    {
-        const int64_t g1 = (k + 1) << NOTE_ANCHOR_SHIFT;
-        const int64_t from = tmAnchorOff[k];
-        const int64_t to = g1 <= activetickcount ? tmAnchorOff[k + 1] : tmTotalBytes;
-        const uint8_t* b = ev_base(&rd, from, to);
-        noteAnchor[k] = (uint64_t)count_note_ons(b + from, b + to);
-    }
-    ev_reader_free(&rd);
-}
-
-// noteAnchor[k]: note ons before tick group k * NOTE_ANCHOR_STRIDE. counted once the stream is complete (the parser does not keep
-// the note ons of every group): a segment of STRIDE groups is whole runs, so it can be walked on its own, and the segments are
-// shared out in contiguous parts so that every thread reads the stream forward (with ZSTD_EVENTS through its own window).
-// needs the packed tick groups (a segment of STRIDE groups is a block of them, whose start offsets are in the tables)
-void Notes_BuildAnchors(void)
-{
-    if (activetickcount <= 0 || noteAnchor == NULL || !Events_Present() || !Timing_Present()) return;
-    int64_t segs = ((activetickcount - 1) >> NOTE_ANCHOR_SHIFT) + 1;
-    parallel_run((int)(segs < parallel_max() ? segs : parallel_max()), count_segments, &segs);
-    uint64_t before = 0;
-    for (int64_t k = 0; k < segs; k++)
-    {
-        const uint64_t seg = noteAnchor[k];
-        noteAnchor[k] = before;
-        before += seg;
-    }
-}
-
 int64_t Notes_Before(int64_t idx)
 {
     if (idx >= activetickcount) return (int64_t)totalnotes;
@@ -480,5 +444,5 @@ int64_t Notes_Before(int64_t idx)
     if (rd.winBlocks == 0) rd.winBlocks = 2;
 #endif
     const uint8_t* b = ev_base(&rd, from, to);
-    return notes + count_note_ons(b + from, b + to);
+    return notes + Notes_Count(b + from, b + to);
 }

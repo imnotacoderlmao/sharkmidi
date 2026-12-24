@@ -289,8 +289,8 @@ extern int filename_len;
 extern uint8_t trackPalette[256][3]; // new ones for every file. (track % 16) << 4 | channel, the track is 0 without trackcolors
 // note ons in the tick groups before idx (the whole file for idx >= activetickcount)
 int64_t Notes_Before(int64_t idx);
-// fills noteAnchor from the finished stream
-void Notes_BuildAnchors(void);
+// the note ons in [p, end), which has to be whole runs. the merge fills noteAnchor with it
+int64_t Notes_Count(const uint8_t* p, const uint8_t* end);
 void Timing_Free(void);
 int Timing_Present(void);
 int64_t Timing_Bytes(void);                               // what the packed groups take

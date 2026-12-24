@@ -869,6 +869,7 @@ typedef struct
     int64_t idx, tick, tickOff;      // the tick group that is being written, and where it starts
     int64_t group, off, end;         // the next group, where it goes in eventArr, and the end of the chunk there
     uint32_t track;                  // of the group before
+    int64_t counted;                 // the note ons before this are in noteAnchor
 } MergeOut;
 
 static void __attribute__((noinline)) out_grow(uint8_t** data, int64_t* cap)
@@ -880,11 +881,19 @@ static void __attribute__((noinline)) out_grow(uint8_t** data, int64_t* cap)
 
 static MergeOut out_start(int64_t idx, int64_t group, int64_t off, int64_t end)
 {
-    return (MergeOut){.idx = idx - 1, .tick = -1, .group = group, .off = off, .end = end, .firstBlock = idx >> TIMING_BLOCK_SHIFT, .firstAnchor = (group + TG_ANCHOR - 1) / TG_ANCHOR};
+    return (MergeOut){.idx = idx - 1, .tick = -1, .group = group, .off = off, .counted = off, .end = end, .firstBlock = idx >> TIMING_BLOCK_SHIFT, .firstAnchor = (group + TG_ANCHOR - 1) / TG_ANCHOR};
+}
+
+// adds the note ons of the groups since the last call to the ones of their tick block, while they are still in the cache
+static void __attribute__((noinline)) out_count(MergeOut* m)
+{
+    if (m->off > m->counted) noteAnchor[m->idx >> NOTE_ANCHOR_SHIFT] += (uint64_t)Notes_Count(eventArr + m->counted, eventArr + m->off);
+    m->counted = m->off;
 }
 
 static inline __attribute__((always_inline)) void out_tick(MergeOut* m, int64_t tick)
 {
+    if (((m->idx + 1) & (TIMING_BLOCK - 1)) == 0) out_count(m); // the block before is complete
     if ((++m->idx & (TIMING_BLOCK - 1)) == 0)
     {
         const int64_t b = m->idx >> TIMING_BLOCK_SHIFT;
@@ -1002,6 +1011,7 @@ static MergeOut merge_heap(const TrackScan* ts, int32_t tracks, TrackFreed* free
             for (int32_t i = 0; i < tracks; i++) // what is in the heap is still needed
                 if (ts[i].ev) track_done(&ts[i], &freed[i], &(TrackPos){.p = at[i].p, .off = at[i].off - size[i]});
             #ifdef ZSTD_EVENTS
+            out_count(&m); // the raw events are gone after this
             Events_Mark(m.off);
             Events_Work();
             #endif
@@ -1010,6 +1020,7 @@ static MergeOut merge_heap(const TrackScan* ts, int32_t tracks, TrackFreed* free
         else heap[0] = heap[--n];
         if (n > 1) merge_sift_down(heap, n, 0);
     }
+    out_count(&m);
     free(heap);
     free(at);
     free(size);
@@ -1135,6 +1146,7 @@ static void merge_chunk(MergeOut* m, const TrackScan* ts, int32_t tracks, const 
             events[g.track] += g.size;
         }
     }
+    out_count(m);
     free(first);
     free(where);
     free(found);
@@ -1302,8 +1314,9 @@ static void merge_tracks(TrackScan* ts, int32_t tracks)
     tmAnchorTick = malloc((size_t)blocks * sizeof(int64_t));
     tmAnchorOff = malloc((size_t)blocks * sizeof(int64_t));
     tmAnchorPos = malloc((size_t)blocks * sizeof(uint64_t));
+    noteAnchor = calloc((size_t)blocks, sizeof(uint64_t));
     if (keepIndex) trackGroups.anchors = malloc((size_t)(groups / TG_ANCHOR + 1) * sizeof(TrackAnchor));
-    need_memory(freed && tmAnchorTick && tmAnchorOff && tmAnchorPos && (trackGroups.anchors || !keepIndex), "the tick groups and the track index");
+    need_memory(freed && tmAnchorTick && tmAnchorOff && tmAnchorPos && noteAnchor && (trackGroups.anchors || !keepIndex), "the tick groups and the track index");
 
     MergeOut one, *out = &one;
     int64_t chunks = 1;
@@ -1328,7 +1341,7 @@ static void merge_tracks(TrackScan* ts, int32_t tracks)
 
     MergeOut* last = &out[chunks - 1]; // the end entry
     last->idx = activetickcount - 1;
-    last->off = (int64_t)bytecount;
+    last->off = last->counted = (int64_t)bytecount;
     out_tick(last, INT64_MAX);
     tmBlocks = (activetickcount >> TIMING_BLOCK_SHIFT) + 1;
     tmTotalBytes = (int64_t)bytecount;
@@ -1338,6 +1351,13 @@ static void merge_tracks(TrackScan* ts, int32_t tracks)
     int64_t* indexAt = malloc((size_t)(chunks + 1) * sizeof(int64_t));
     need_memory(timeAt && indexAt, "the merge");
     timeAt[0] = indexAt[0] = 0;
+    uint64_t notes = 0;
+    for (int64_t b = 0; b < blocks; b++) // from the note ons in every block to the ones before it
+    {
+        const uint64_t in = noteAnchor[b];
+        noteAnchor[b] = notes;
+        notes += in;
+    }
     for (int64_t c = 0; c < chunks; c++)
     {
         timeAt[c + 1] = timeAt[c] + out[c].timeN;
@@ -1491,9 +1511,6 @@ int LoadMIDI(const char* filepath)
         Console_Note("the events stay raw"); // Events_Begin had no memory for the block table, ev_base reads the raw stream then
 #endif
     loading_says("finalizing events and sorting metadata");
-    noteAnchor = calloc((size_t)(activetickcount >> NOTE_ANCHOR_SHIFT) + 1, sizeof(uint64_t));
-    need_memory(noteAnchor != NULL, "the note counts");
-    Notes_BuildAnchors();
     SysExEvent sex = {.tick = INT64_MAX};
     SysExEvent_arr_push(&sysexs, sex);
 
