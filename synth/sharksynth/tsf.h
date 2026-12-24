@@ -1894,7 +1894,7 @@ struct tsf_bank { int count; struct tsf_bank_filter filters[TSF_BANK_FILTERS]; }
 #define TSF_BUS_RATIO 4 /* highest pitch ratio */
 #define TSF_BUS_GROUPS (TSF_LANES_MAXN * TSF_BUS_RATIO / 16 + 1) /* of 16 source samples */
 #define TSF_BUS_GAINS 24 /* effect chunks, and some for what a bus reaches beyond the block */
-#define TSF_BUS_PHASE(B, INC) ((tsf_u64)(tsf_u32)((B)->clock * (INC))) /* position of a bus at the start of the block: 0 to 1; continues from block to block */
+#define TSF_BUS_PHASE(B, INC) ((tsf_u64)(tsf_u32)((B)->clock * (INC)) + ((tsf_u64)1 << 32)) /* position of a bus at the start of the block: 1 to 2, as the interpolation needs the sample before too (without it every block begins with a click); continues from block to block */
 struct tsf_bus
 {
 	tsf_u64 inc; int filter, groups;
@@ -2581,7 +2581,7 @@ TSF_AVX2_FN static int tsf_bus_add_steady(tsf* f, struct tsf_lanes* B, struct ts
 			{
 				lastInc = inc[i]; busPhase = TSF_BUS_PHASE(B, lastInc); busGroups = (int)((busPhase + (tsf_u64)(frames - 1) * lastInc) >> 32) / 16 + 2; /* as in tsf_bus_find */
 				/* the middle of the first group (its start, for a ramp) in samples of the block, and from there to the next. Half a chunk early: that is how far the steps of the other paths lag behind. */
-				r = (float)pitch; s = 16.0f / r; t0 = ((lastInc < ((tsf_u64)1 << 31) ? 0.0f : 8.0f) - (float)(tsf_u32)busPhase * (1.0f / 4294967296.0f)) / r - 0.5f * TSF_LANES_FX;
+				r = (float)pitch; s = 16.0f / r; t0 = ((lastInc < ((tsf_u64)1 << 31) ? 0.0f : 8.0f) - (float)(busPhase >> 8) * (1.0f / 16777216.0f)) / r - 0.5f * TSF_LANES_FX;
 			}
 			const long long shifted = (long long)(phase[i] - busPhase); /* the voice's position at sample 0 of the bus */
 			at[i] = (int)(shifted >> 32); fraction[i] = (tsf_u32)shifted >> 8; groups[i] = busGroups; ratio[i] = r; step[i] = s; start[i] = t0;
@@ -2837,6 +2837,7 @@ static int tsf_lanes_add_until(tsf* f, struct tsf_lanes* B, struct tsf_voice* v,
 	const TSF_BOOL looping = (v->loopStart < v->loopEnd && v->loopEnd < region->end);
 	const TSF_BOOL dynamicPitch = (region->modLfoToPitch || region->modEnvToPitch || v->vibToPitch != 0.0f);
 	if (!tsf_has_avx2 || n <= 0 || frames > TSF_LANES_MAXN || frames % TSF_LANES_FX || (start && v->fxPos) || rate < 40000.0f) return 0;
+	if (start && (v->lowpass.z1 != 0.0f || v->lowpass.z2 != 0.0f)) return 0; /* goes on in the middle of the block: its filter state would be let out at the block's start */
 	if (stop >= 0 && looping && region->loop_mode == TSF_LOOPMODE_SUSTAIN) return 0; /* the release ends its loop */
 	const double maxRatio = (!looping || (v->loopEnd - v->loopStart >= 128 && v->loopEnd >= 72) ? 8.0 : 2.0);
 	if (!(v->sourceSamplePosition >= 0.0) || (!dynamicPitch && !(v->pitchRatio > 1e-6 && v->pitchRatio <= maxRatio))) return 0;
@@ -3039,6 +3040,48 @@ static void tsf_voice_render_mono(tsf* f, struct tsf_voice* v, float* outputBuff
 	tsf_voice_render_ex(f, v, outputBuffer, numSamples, TSF_MONO);
 }
 
+/* The volume envelope of a soundfont takes 1 ms (-12000 timecents) to open when a region says nothing else, and samples that do not begin with silence rely on
+   it: without it they click. Gains go in steps of an effect chunk here, too coarse for that, so it is done once in the samples: each start that is played
+   without an attack is faded in. Not where another region plays through it, or where a loop does. */
+struct tsf_start { unsigned int offset, end, length; };
+static int tsf_start_order(const void* a, const void* b)
+{
+	const unsigned int x = ((const struct tsf_start*)a)->offset, y = ((const struct tsf_start*)b)->offset;
+	return (x > y) - (x < y);
+}
+static int tsf_fade_starts(tsf* f)
+{
+	int num = 0, i, j, p; unsigned int reach = 0, k; struct tsf_start* starts;
+	for (p = 0; p < f->presetNum; p++) num += f->presets[p].regionNum;
+	if (!num) return 1;
+	if (!(starts = (struct tsf_start*)TSF_MALLOC((size_t)num * sizeof(*starts)))) return 0;
+	for (num = p = 0; p < f->presetNum; p++) for (i = 0; i < f->presets[p].regionNum; i++)
+	{
+		const struct tsf_region* r = &f->presets[p].regions[i];
+		unsigned int length = (r->ampenv.delay > 0.0f || r->ampenv.attack > 0.0f ? 0 : r->sample_rate / 1000);
+		if (r->offset >= r->end) continue;
+		if (length > r->end - r->offset) length = r->end - r->offset;
+		if (r->loop_mode != TSF_LOOPMODE_NONE && r->loop_start < r->loop_end && r->loop_start < r->offset + length) length = (r->loop_start > r->offset ? r->loop_start - r->offset : 0);
+		starts[num++] = (struct tsf_start){ r->offset, r->end, length };
+	}
+	qsort(starts, (size_t)num, sizeof(*starts), tsf_start_order);
+	for (i = 0; i < num; i = j)
+	{
+		/* all that start here: the shortest fade of those that want one */
+		unsigned int length = 0, end = 0;
+		for (j = i; j < num && starts[j].offset == starts[i].offset; j++)
+		{
+			if (starts[j].length && (!length || starts[j].length < length)) length = starts[j].length;
+			if (starts[j].end > end) end = starts[j].end;
+		}
+		if (j < num && starts[j].offset - starts[i].offset < length) length = starts[j].offset - starts[i].offset;
+		if (reach <= starts[i].offset) for (k = 0; k < length; k++) { short* x = f->fontSamples + starts[i].offset + k; *x = (short)(*x * (float)k / (float)length); }
+		if (end > reach) reach = end;
+	}
+	TSF_FREE(starts);
+	return 1;
+}
+
 TSFDEF tsf* tsf_load(struct tsf_stream* stream)
 {
 	tsf* res = TSF_NULL;
@@ -3129,6 +3172,7 @@ TSFDEF tsf* tsf_load(struct tsf_stream* stream)
 		res->outSampleRate = 44100.0f;
 		res->fontSamples = samples;
 		samples = TSF_NULL; // don't free below
+		tsf_fade_starts(res); // without the memory for it they click, no more
 	}
 	if (0)
 	{
