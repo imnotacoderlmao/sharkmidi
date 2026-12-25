@@ -71,7 +71,11 @@ enum MidiEventType
     MIDI_EV_PROGRAM   = 2,
     MIDI_EV_PITCH     = 3,
     MIDI_EV_SYS_RESET = 4,
-    MIDI_EV_PRESSURE  = 5
+    MIDI_EV_PRESSURE  = 5,
+    MIDI_EV_KEY_PRESSURE = 6, // cc: the key
+    MIDI_EV_PARAM     = 7,    // these three: see params.h. a system reset has the SYSTEM_... as its value
+    MIDI_EV_MASTER    = 8,
+    MIDI_EV_DRUM      = 9
 };
 
 typedef struct
@@ -80,6 +84,8 @@ typedef struct
     uint16_t value;
     uint8_t type, channel, cc;
 } MidiEvent;
+
+#include "params.h"
 
 typedef struct { uint64_t index; } EventReader;
 
@@ -120,6 +126,7 @@ static struct
     uint64_t evStart;           // the first one of the request
     _Atomic uint64_t evWritten, evConsumed;
     _Atomic double known;       // all controller events before this moment are there
+    _Atomic int glides;         // notes may glide or cut each other off (portamento, mono), so the synth looks at the order they come in
 } input;
 
 #define feed_need(p) feed_check((p) != NULL)
@@ -140,6 +147,8 @@ static void feed_event(float sec, int type, int channel, int cc, int value)
     uint64_t r = atomic_load_explicit(&input.evConsumed, memory_order_acquire);
     if (r < input.evStart) r = input.evStart;
     if (w - r >= FEED_EVENTS) return; // more than two million in a block, the ahead pass waits otherwise
+    if ((type == MIDI_EV_CC && (cc == 84 || cc == 126 || ((cc == 65 || cc == 68) && value >= 64))) || (type == MIDI_EV_PARAM && cc == CP_MONO && value))
+        atomic_store_explicit(&input.glides, 1, memory_order_relaxed);
     input.events[w & (FEED_EVENTS - 1)] = (MidiEvent){ { sec }, (uint16_t)value, (uint8_t)type, (uint8_t)channel, (uint8_t)cc };
     atomic_store_explicit(&input.evWritten, w + 1, memory_order_release);
 }
@@ -166,15 +175,6 @@ static EventReader eventReaderSeekBefore(const Song* song, float sec)
         if (input.events[mid & (FEED_EVENTS - 1)].time.sec < sec) lo = mid + 1; else hi = mid;
     }
     return (EventReader){ lo };
-}
-
-// GM, GS or XG on
-static int sysex_is_reset(const uint8_t* m, int32_t n)
-{
-    if (n > 0 && m[0] == 0xF0) { m++; n--; }
-    if (n >= 5 && m[0] == 0x7E && m[1] == 0x7F && m[2] == 0x09 && (m[3] == 0x01 || m[3] == 0x03)) return 1;
-    if (n >= 9 && m[0] == 0x41 && m[2] == 0x42 && m[3] == 0x12 && m[4] == 0x40 && m[5] == 0x00 && m[6] == 0x7F && m[7] == 0x00) return 1;
-    return n >= 8 && m[0] == 0x43 && m[2] == 0x4C && m[3] == 0x00 && m[4] == 0x00 && m[5] == 0x7E && m[6] == 0x00;
 }
 
 #define FEED_LIMIT ((double)(BLOCK - 1) / RATE) // seconds from the start of a block that belong to it, see advanceSongBlock. the last sample is in the next one

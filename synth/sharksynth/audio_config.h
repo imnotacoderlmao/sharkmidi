@@ -181,20 +181,37 @@ typedef struct {
 } PresetCache;
 
 typedef struct {
-    uint8_t bankMsb;
+    uint8_t bankMsb; /* for the next program ... */
     uint8_t bankLsb;
+    uint8_t programMsb; /* ... and of this one */
+    uint8_t programLsb;
+    uint8_t drumMap; /* 0: no drums, see params.h */
     uint16_t volume;
     uint16_t expression;
     uint16_t pan;
     uint16_t pitchWheel;
-    uint16_t rpn;
-    uint16_t dataEntry;
+    uint16_t modWheel;
+    uint16_t balance;
+    uint16_t portamentoTime;
+    uint16_t params[CP_NUM]; /* see params.h */
+    ParamNumber param; /* what data entry sets */
     uint8_t program;
-    uint8_t modWheel;
+    uint8_t keyPressure; /* some key has one, see audioEngine.keyPressure */
     uint8_t pressure;
     uint8_t cutoff;
     uint8_t resonance;
-    uint8_t sustain;
+    uint8_t release; /* CC72, 73 and 75 to 78: 64 is what the sound has */
+    uint8_t attack;
+    uint8_t decay;
+    uint8_t vibratoRate;
+    uint8_t vibratoDepth;
+    uint8_t vibratoDelay;
+    uint8_t portamento;
+    uint8_t glideFrom; /* CC84: the key the next note comes from, 255: none */
+    uint8_t soft;
+    uint8_t legato;
+    uint8_t tuned; /* there is a scale tuning */
+    uint8_t sustain; /* bit 0: CC64, bit 1: CC69 */
     uint8_t sostenuto;
     uint8_t reverb; /* CC91 and CC93 */
     uint8_t chorus;
@@ -202,9 +219,6 @@ typedef struct {
     float gain;
     float gainDB;
     float panOffset;
-    float pitchRange;
-    float fineTune;   /* semitones */
-    float coarseTune;
     float pitchSemis;
     int dirtyGain;
     int dirtyPan;
@@ -212,6 +226,7 @@ typedef struct {
     int dirtyPitch;
     int dirtyFilter;
     int dirtyVibrato;
+    int dirtyRelease;
     int dirtySustain;
     int dirtySostenuto;
     int allNotesOff;
@@ -336,6 +351,11 @@ static AudioSettings audioSettings = {
     .maxLayers    = 32
 };
 
+/* Portamento: a voice on its way to the pitch of its key */
+#define KEY_GLIDES 8
+typedef struct { int voice; unsigned tag; float cents, step; } VoiceGlide;
+#define MAX_GLIDES 512 /* notes per block whose start is looked at for it */
+
 static struct {
     tsf *soundFont;
     Song *song;
@@ -359,10 +379,21 @@ static struct {
 
     ChannelState channels[16];
     int dirtyChannelMask;
+    uint8_t keyPressure[16][128];
+    uint16_t master[MP_NUM]; /* see params.h */
+    float masterNow[2]; /* left and right, as the limiter has it; -1: takes the new one at once */
+    DrumParams drums;
+    uint8_t drumSet[DRUM_MAPS][128]; /* there is something in drums for the key */
 
     /* Notes of this block that end others of their exclusive class (hi-hats) */
-    struct { long long clock; uint8_t exclusive, channel; } cuts[MAX_CUTS];
+    struct { long long clock; uint8_t exclusive, channel; } cuts[MAX_CUTS]; /* exclusive 255: ends all of the channel (mono) */
     int numCuts;
+    struct { float at; uint8_t key, channel, from; } glides[MAX_GLIDES]; /* notes of this block that start at the pitch of another key */
+    int numGlides;
+    uint8_t lastKey[16]; /* + 1 */
+    float glideCents[128]; /* of the note that is being started, 0: it does not glide */
+    VoiceGlide keyGlides[128][KEY_GLIDES];
+    uint8_t numKeyGlides[128];
 
     EventReader eventReader;
     MidiEvent nextMidiEvent;

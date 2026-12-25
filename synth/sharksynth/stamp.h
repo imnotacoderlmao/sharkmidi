@@ -1161,6 +1161,9 @@ static int stampChangesSound(const MidiEvent *ev) {
         stamps.pitch[ch] = ev->value & 0x3FFF;
         return changed;
     }
+    if (ev->type == MIDI_EV_KEY_PRESSURE) return 1;
+    if (ev->type == MIDI_EV_PARAM) return ev->cc != CP_DRUMS && ev->cc != CP_MOD_RANGE;
+    if (ev->type == MIDI_EV_MASTER) return ev->cc == MP_FINE_TUNE || ev->cc == MP_COARSE_TUNE ? 2 : 0;
     if (ev->type == MIDI_EV_PRESSURE) {
         int changed = stamps.cc[ch][3] != (ev->value & 127); /* kept in the place of an unused controller */
         stamps.cc[ch][3] = ev->value & 127;
@@ -1168,14 +1171,14 @@ static int stampChangesSound(const MidiEvent *ev) {
     }
     if (ev->type != MIDI_EV_CC) return 0;
     switch (ev->cc) {
-    case 1: case 7: case 10: case 11: case 39: case 42: case 43: case 64: case 66: case 71: case 74: case 91: case 93: {
+    case 1: case 7: case 8: case 10: case 11: case 33: case 39: case 42: case 43: case 64: case 66: case 68: case 69: case 71: case 72: case 74: case 76: case 77: case 91: case 93: {
         int changed = stamps.cc[ch][ev->cc] != (ev->value & 127);
         stamps.cc[ch][ev->cc] = ev->value & 127;
         return changed;
     }
-    case 6: case 38: /* may set the pitch bend range or tuning */
+    case 6: case 38: case 96: case 97: /* may set the pitch bend range or tuning */
         return 1;
-    case 120: case 121: case 123:
+    case 120: case 121: case 123: case 124: case 125: case 126: case 127:
         memset(stamps.cc[ch], 255, 128);
         stamps.pitch[ch] = -1;
         return 1;
@@ -1285,19 +1288,19 @@ static StampSound *stampRequest(StampKey *k, int key, const RegionInfo *region, 
 }
 
 static StampKind *stampKindFor(StampKey *k, int key, const RegionInfo *region, const ChannelState *ch, float sec, float releaseSec, float reach, int request) {
-    float pan = region->pan + ch->panOffset;
+    float pan = region->pan + ch->panOffset, pitch = channelPitch(ch, key);
     int panKey = (int)lrintf((pan < -0.5f ? -0.5f : pan > 0.5f ? 0.5f : pan) * 16384.f);
-    uint16_t sends = channelSends(ch, region->region);
+    uint16_t sends = channelSends(ch, region->region, key);
     StampKind *found = NULL;
     for (StampKind *kind = k->kinds; kind; kind = kind->next) {
         const StampSound *s = kind->sound;
-        if (s->region != region || kind->pan != panKey || kind->sends != sends || s->pitch != ch->pitchSemis || s->releaseSec != releaseSec || s->maxSec < sec) continue;
+        if (s->region != region || kind->pan != panKey || kind->sends != sends || s->pitch != pitch || s->releaseSec != releaseSec || s->maxSec < sec) continue;
         if (atomic_load(&kind->sound->ready)) return kind; /* the longest one, they are added in front */
         if (!found) found = kind;
     }
     if (found) return found;
     if (!request || k->numKinds >= STAMP_KINDS_PER_KEY) return NULL;
-    StampSound *s = stampRequest(k, key, region, ch->pitchSemis, sec, releaseSec, reach);
+    StampSound *s = stampRequest(k, key, region, pitch, sec, releaseSec, reach);
     StampKind *kind = s ? calloc(1, sizeof *kind) : NULL;
     if (!kind) return NULL;
     kind->sound = s;
@@ -1390,7 +1393,8 @@ static void stampEndOldest(StampKey *k, int channelIdx, int at, int fade) {
 }
 
 static int stampFollows(const ChannelState *ch) {
-    return !(ch->sustain || ch->sostenuto || ch->modWheel || ch->pressure || ch->cutoff != 64 || ch->resonance != 64);
+    return !(ch->sustain || ch->sostenuto || ch->modWheel || ch->pressure || ch->keyPressure || ch->cutoff != 64 || ch->resonance != 64 || ch->balance != 8192 ||
+             ch->vibratoDepth != 64 || ch->legato || ch->params[CP_MONO] || channelShapes(ch));
 }
 
 /* Takes the note if stamps can and should play it. Runs on the thread that handles the key. */
@@ -1403,6 +1407,8 @@ static int stampTakeNote(int key, int channelIdx, int velocity, float noteGain, 
     const uint32_t *held = audioEngine.song->held;
     int open = held && end.sec >= NOTE_OPEN_SEC;
     if ((!open && sec > STAMP_MAX_SEC) || advanceSamples > 1.5 || !stampFollows(ch)) return 0;
+    if (audioEngine.glideCents[key] != 0.f || channelDrum(ch, key)) return 0;
+    float pitch = channelPitch(ch, key);
     if (ch->gain <= 1e-6f) return 0; /* a stamp would stay silent when the channel is turned up */
     if (sec < 1.f / RATE) sec = 1.f / RATE;
     int length = open ? 0 : (int)(sec * RATE + 0.5f);
@@ -1411,14 +1417,14 @@ static int stampTakeNote(int key, int channelIdx, int velocity, float noteGain, 
 
     float release = 0.f;
     for (int i = 0; i < need; i++) {
-        float ring = stampRingOut(match[i], key, ch->pitchSemis);
+        float ring = stampRingOut(match[i], key, pitch);
         if (match[i]->region->loop_mode == TSF_LOOPMODE_SUSTAIN || match[i]->region->group || ring > STAMP_MAX_RELEASE) return 0;
         if (ring > release) release = ring;
     }
     float reach = 0.f, releaseSec = stamps.roomy && !held ? stampReleaseLength(match[0]->region, sec, &reach) : STAMP_HOLDS;
     StampKey *k = &stamps.keys[key];
     if (held) atomic_store_explicit(&stamps.playedAt[channelIdx], audioEngine.sampleClock, memory_order_relaxed);
-    uint32_t alike = (uint32_t)match[0]->regionIndex * 31u + (uint32_t)match[0]->presetIndex * 1009u + (uint32_t)(int)(ch->pitchSemis * 64.f) * 7919u + (uint32_t)(int)(ch->panOffset * 128.f) * 263u + channelSends(ch, match[0]->region) * 97u;
+    uint32_t alike = (uint32_t)match[0]->regionIndex * 31u + (uint32_t)match[0]->presetIndex * 1009u + (uint32_t)(int)(pitch * 64.f) * 7919u + (uint32_t)(int)(ch->panOffset * 128.f) * 263u + channelSends(ch, match[0]->region, key) * 97u;
     alike += releaseSec >= 0.f ? 3u + (uint32_t)(releaseSec * 1000.f) : (uint32_t)((sec > 0.25f) + (sec > 1.f)); /* ... and the lengths that share one */
     float share = stampShare(key, alike);
     int crowd = stampCrowd(), sounding = audioEngine.keyRings[key].count + (k->sounding + k->numNotes) / need;

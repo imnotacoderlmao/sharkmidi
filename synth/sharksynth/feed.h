@@ -38,9 +38,10 @@ typedef struct
 {
     uint8_t cc[128];
     uint8_t program, programMsb, programLsb, pressure; // the bank counts when the program is chosen
-    uint8_t rpnMsb, rpnLsb;
-    uint8_t rpn[3][2];
+    ParamNumber param;
     uint16_t bend;
+    uint16_t params[CP_NUM];    // PARAM_UNSET: not set
+    uint8_t keyPressure[128];   // 0: none
 } FeedChannel;
 
 typedef struct
@@ -48,6 +49,8 @@ typedef struct
     int64_t group;              // before this tick group
     uint32_t sounding[2048];    // note ons without an off yet, by channel << 7 | key
     FeedChannel channels[16];
+    uint16_t master[MP_NUM];    // PARAM_UNSET: not set
+    DrumParams drums;
 } FeedState;
 
 static struct
@@ -130,27 +133,68 @@ static int feed_events_waiting(void)
 }
 
 // ---- the state at any tick, for seeking ----
-static void feed_channels_reset(FeedChannel* c)
+static void feed_state_reset(FeedState* s, int system)
 {
-    memset(c, 255, 16 * sizeof(*c));
-    for (int i = 0; i < 16; i++) c[i].bend = 8192;
+    memset(s->channels, 255, sizeof(s->channels));
+    memset(s->master, 255, sizeof(s->master));
+    memset(&s->drums, 255, sizeof(s->drums));
+    s->master[MP_SYSTEM] = (uint16_t)system;
+    for (int i = 0; i < 16; i++)
+    {
+        s->channels[i].bend = 8192;
+        s->channels[i].param = (ParamNumber){0};
+        memset(s->channels[i].keyPressure, 0, sizeof(s->channels[i].keyPressure));
+    }
 }
 
-static void feed_channel_cc(FeedChannel* c, int cc, int value)
+static void feed_channel_cc(FeedState* s, int ch, int cc, int value)
 {
+    FeedChannel* c = &s->channels[ch];
+    if (cc >= 98 && cc <= 101) { param_select(&c->param, cc, value); return; }
+    if (cc == 6 || cc == 38 || cc == 96 || cc == 97)
+    {
+        const int map = channel_drum_map(s->master[MP_SYSTEM], c->params, c->programMsb == 255 ? 0 : c->programMsb, ch);
+        MidiEvent same;
+        if (!param_data(&c->param, c->params, map, ch, cc, value, &same)) return;
+        if (same.type == MIDI_EV_PARAM) c->params[same.cc] = same.value;
+        else if (same.type == MIDI_EV_DRUM) s->drums.key[map - 1][same.cc][same.value >> 8] = (uint8_t)same.value;
+        else c->cc[same.cc] = (uint8_t)same.value;
+        return;
+    }
     c->cc[cc] = (uint8_t)value;
-    if (cc == 101) c->rpnMsb = (uint8_t)value;
-    else if (cc == 100) c->rpnLsb = (uint8_t)value;
-    else if (cc == 98 || cc == 99) c->rpnMsb = c->rpnLsb = 255;
-    else if ((cc == 6 || cc == 38) && c->rpnMsb == 0 && c->rpnLsb < 3) c->rpn[c->rpnLsb][cc == 38] = (uint8_t)value;
-    else if (cc == 7 || cc == 10 || cc == 11) c->cc[cc + 32] = 255; // the coarse one clears the fine one
+    if (cc == 1 || cc == 5 || cc == 7 || cc == 10 || cc == 11) c->cc[cc + 32] = 255; // the coarse one clears the fine one
+    else if (cc == 126 || cc == 127) c->params[CP_MONO] = cc == 126;
     else if (cc == 121) // the same ones as channelResetControllers
     {
-        c->cc[1] = c->cc[11] = c->cc[43] = c->cc[64] = c->cc[66] = 255;
-        c->rpnMsb = c->rpnLsb = c->pressure = 255;
+        static const uint8_t gone[] = { 1, 33, 11, 43, 64, 65, 66, 67, 68, 69, 84 };
+        for (size_t i = 0; i < sizeof(gone); i++) c->cc[gone[i]] = 255;
+        c->param = (ParamNumber){0};
+        c->pressure = 255;
+        memset(c->keyPressure, 0, sizeof(c->keyPressure));
         c->bend = 8192;
     }
 }
+
+static void feed_program(FeedChannel* c, int program)
+{
+    c->program = (uint8_t)program;
+    c->programMsb = c->cc[0];
+    c->programLsb = c->cc[32];
+}
+
+// what a sysex sets
+static FeedState* feedSink; // one thread
+static void feed_state_event(float sec, int type, int ch, int cc, int value)
+{
+    (void)sec;
+    if (type == MIDI_EV_SYS_RESET) feed_state_reset(feedSink, value);
+    else if (type == MIDI_EV_CC) feed_channel_cc(feedSink, ch, cc, value);
+    else if (type == MIDI_EV_PROGRAM) feed_program(&feedSink->channels[ch], value);
+    else if (type == MIDI_EV_PARAM) feedSink->channels[ch].params[cc] = (uint16_t)value;
+    else if (type == MIDI_EV_MASTER) feedSink->master[cc] = (uint16_t)value;
+    else if (type == MIDI_EV_DRUM) feedSink->drums.key[ch - 1][cc][value >> 8] = (uint8_t)value;
+}
+static void feed_no_event(float sec, int type, int ch, int cc, int value) { (void)sec; (void)type; (void)ch; (void)cc; (void)value; }
 
 // goes on with the state through the events in [p, end)
 static void feed_scan(FeedState* s, const uint8_t* p, const uint8_t* end)
@@ -165,8 +209,9 @@ static void feed_scan(FeedState* s, const uint8_t* p, const uint8_t* end)
         {
         case 0x80: do { const uint32_t key = *p++; sounding[key] -= sounding[key] > 0; } while (!(*p & 0x80)); break;
         case 0x90: do sounding[*p++]++; while (!(*p & 0x80)); break;
-        case 0xB0: do feed_channel_cc(c, *p++, (int)third); while (!(*p & 0x80)); break;
-        case 0xC0: do c->program = *p++; while (!(*p & 0x80)); c->programMsb = c->cc[0]; c->programLsb = c->cc[32]; break;
+        case 0xB0: do feed_channel_cc(s, (int)(st & 15), *p++, (int)third); while (!(*p & 0x80)); break;
+        case 0xC0: do feed_program(c, *p++); while (!(*p & 0x80)); break;
+        case 0xA0: do c->keyPressure[*p++] = (uint8_t)third; while (!(*p & 0x80)); break;
         case 0xD0: do c->pressure = *p++; while (!(*p & 0x80)); break;
         case 0xE0: do c->bend = (uint16_t)(*p++ | third << 7); while (!(*p & 0x80)); break;
         default:   do p++; while (!(*p & 0x80)); break;
@@ -183,34 +228,34 @@ static void feed_state_at(FeedState* s, int64_t group)
     else
     {
         memset(s, 0, sizeof(*s));
-        feed_channels_reset(s->channels);
+        feed_state_reset(s, SYSTEM_ANY);
     }
     EvReader reader = {0};
     int64_t from = Timing_OffsetAt(s->group), kept = from;
     const int64_t end = Timing_OffsetAt(group);
+    // sysex that set something and are in front of this group or a later one
     uint32_t sysex = 0;
-    int64_t resetAt = INT64_MAX; // the group the next reset is in front of
-    for (;; sysex++)
+    if (s->group > 0)
     {
-        if (sysexArr[sysex].tick == INT64_MAX) break;
-        if (sysex_is_reset(sysexArr[sysex].message, sysexArr[sysex].size) && (resetAt = Timing_FindTick(sysexArr[sysex].tick)) >= s->group) break;
-        resetAt = INT64_MAX;
+        TimingCursor before;
+        Timing_Seek(&before, s->group - 1);
+        while (sysexArr[sysex].tick <= before.tick) sysex++;
     }
+    int64_t sysexAt = -1; // the group the next one is in front of
     while (s->group < group)
     {
-        if (s->group == resetAt)
+        for (; sysexAt <= s->group; sysex++)
         {
-            feed_channels_reset(s->channels);
-            resetAt = INT64_MAX;
-            for (sysex++; sysexArr[sysex].tick != INT64_MAX; sysex++)
-                if (sysex_is_reset(sysexArr[sysex].message, sysexArr[sysex].size) && (resetAt = Timing_FindTick(sysexArr[sysex].tick)) > s->group) break;
-                else resetAt = INT64_MAX;
+            if (sysexAt == s->group) { feedSink = s; sysex_events(sysexArr[sysex - 1].message, sysexArr[sysex - 1].size, 0.f, feed_state_event); }
+            while (sysexArr[sysex].tick != INT64_MAX && !sysex_events(sysexArr[sysex].message, sysexArr[sysex].size, 0.f, feed_no_event)) sysex++;
+            if (sysexArr[sysex].tick == INT64_MAX) { sysexAt = INT64_MAX; break; }
+            sysexAt = Timing_FindTick(sysexArr[sysex].tick);
         }
-        // up to a block start about a piece further on, or the end, or the next reset
+        // up to a block start about a piece further on, or the end, or the next sysex
         int64_t to = group, block = (s->group >> TIMING_BLOCK_SHIFT) + 1;
         while (block < tmBlocks && tmAnchorOff[block] - from < FEED_PIECE) block++;
         if (block < tmBlocks && block << TIMING_BLOCK_SHIFT < to) to = block << TIMING_BLOCK_SHIFT;
-        if (resetAt < to) to = resetAt;
+        if (sysexAt < to) to = sysexAt;
         const int64_t off = to == group ? end : Timing_OffsetAt(to);
         const uint8_t* b = ev_base(&reader, from, off);
         feed_scan(s, b + from, b + off);
@@ -239,10 +284,14 @@ static void feed_state_at(FeedState* s, int64_t group)
 // the events that bring a synth that was just reset to the state
 static void feed_chase(const FeedState* s, float sec)
 {
-    static const uint8_t order[] = { 1, 7, 39, 11, 43, 10, 42, 64, 66, 71, 74, 91, 93 };
+    static const uint8_t order[] = { 1, 33, 5, 37, 7, 39, 8, 11, 43, 10, 42, 64, 65, 66, 67, 68, 69, 71, 72, 73, 74, 75, 76, 77, 78, 91, 93 }; // not 84, that was for one note
+    for (int i = 0; i < MP_NUM; i++)
+        if (s->master[i] != PARAM_UNSET) feed_event(sec, MIDI_EV_MASTER, 0, i, s->master[i]);
     for (int ch = 0; ch < 16; ch++)
     {
         const FeedChannel* c = &s->channels[ch];
+        for (int i = 0; i < CP_NUM; i++)
+            if (c->params[i] != PARAM_UNSET) feed_event(sec, MIDI_EV_PARAM, ch, i, c->params[i]);
         if (c->program != 255)
         {
             feed_event(sec, MIDI_EV_CC, ch, 0, c->programMsb == 255 ? 0 : c->programMsb);
@@ -253,21 +302,20 @@ static void feed_chase(const FeedState* s, float sec)
         if (c->cc[32] != 255) feed_event(sec, MIDI_EV_CC, ch, 32, c->cc[32]);
         for (size_t i = 0; i < sizeof(order); i++)
             if (c->cc[order[i]] != 255) feed_event(sec, MIDI_EV_CC, ch, order[i], c->cc[order[i]]);
-        for (int r = 0; r < 3; r++)
+        if (c->param.kind)
         {
-            if (c->rpn[r][0] == 255 && c->rpn[r][1] == 255) continue;
-            static const uint8_t usual[3] = { 2, 64, 64 };
-            feed_event(sec, MIDI_EV_CC, ch, 101, 0);
-            feed_event(sec, MIDI_EV_CC, ch, 100, r);
-            feed_event(sec, MIDI_EV_CC, ch, 38, c->rpn[r][1] == 255 ? 0 : c->rpn[r][1]);
-            feed_event(sec, MIDI_EV_CC, ch, 6, c->rpn[r][0] == 255 ? usual[r] : c->rpn[r][0]);
+            feed_event(sec, MIDI_EV_CC, ch, c->param.kind == 1 ? 101 : 99, c->param.msb);
+            feed_event(sec, MIDI_EV_CC, ch, c->param.kind == 1 ? 100 : 98, c->param.lsb);
         }
-        feed_event(sec, MIDI_EV_CC, ch, 98, 0); // no parameter chosen
-        if (c->rpnMsb != 255) feed_event(sec, MIDI_EV_CC, ch, 101, c->rpnMsb);
-        if (c->rpnLsb != 255) feed_event(sec, MIDI_EV_CC, ch, 100, c->rpnLsb);
         if (c->bend != 8192) feed_event(sec, MIDI_EV_PITCH, ch, 0, c->bend);
         if (c->pressure != 255) feed_event(sec, MIDI_EV_PRESSURE, ch, 0, c->pressure);
+        for (int key = 0; key < 128; key++)
+            if (c->keyPressure[key]) feed_event(sec, MIDI_EV_KEY_PRESSURE, ch, key, c->keyPressure[key]);
     }
+    for (int map = 0; map < DRUM_MAPS; map++)
+        for (int key = 0; key < 128; key++)
+            for (int i = 0; i < DP_NUM; i++)
+                if (s->drums.key[map][key][i] != 255) feed_event(sec, MIDI_EV_DRUM, map + 1, key, i << 8 | s->drums.key[map][key][i]);
 }
 
 // ---- the ahead pass ----
@@ -355,8 +403,7 @@ static void feed_ahead(double until)
     {
         const float sec = (float)a->sec; // good enough for the ends of notes, those are in ms
         for (; sysexArr[feed.sysex].tick <= a->at.tick; feed.sysex++)
-            if (sysex_is_reset(sysexArr[feed.sysex].message, sysexArr[feed.sysex].size))
-                feed_event((float)feed_sec(&feed.sysexSegment, sysexArr[feed.sysex].tick), MIDI_EV_SYS_RESET, 0, 0, 0);
+            sysex_events(sysexArr[feed.sysex].message, sysexArr[feed.sysex].size, (float)feed_sec(&feed.sysexSegment, sysexArr[feed.sysex].tick), feed_event);
         const int64_t from = a->at.off;
         feed_pass_next(a);
         const uint8_t* b = ev_base(&a->reader, from, a->at.off);
@@ -384,6 +431,7 @@ static void feed_ahead(double until)
             case 0x90: do feed.sounding[base | *p++]++; while (!(*p & 0x80)); break;
             case 0xB0: do feed_event(sec, MIDI_EV_CC, ch, *p++, (int)third); while (!(*p & 0x80)); break;
             case 0xC0: do feed_event(sec, MIDI_EV_PROGRAM, ch, 0, *p++); while (!(*p & 0x80)); break;
+            case 0xA0: do feed_event(sec, MIDI_EV_KEY_PRESSURE, ch, *p++, (int)third); while (!(*p & 0x80)); break;
             case 0xD0: do feed_event(sec, MIDI_EV_PRESSURE, ch, 0, *p++); while (!(*p & 0x80)); break;
             case 0xE0: do feed_event(sec, MIDI_EV_PITCH, ch, 0, (int)(*p++ | third << 7)); while (!(*p & 0x80)); break;
             default:   do p++; while (!(*p & 0x80)); break;

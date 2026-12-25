@@ -116,12 +116,21 @@ static void voiceInitFromRegion(struct tsf_voice *voice, int key, int channelIdx
     voice->heldSustain = 0;
     voice->fxPos = 0;
     voice->lpFres = TSF_NOT_SOUNDED;
-    voice->vibToPitch = channelVibrato(ch, rg);
+    voice->vibToPitch = channelVibrato(ch, rg, key);
+    double basePitchTC = tsf_region_cents(rg, key);
+    float basePan = info->pan;
+    const uint8_t *drum = channelDrum(ch, key);
+    if (drum) {
+        float level = drumPart(drum, DP_LEVEL, 100.f / 127.f) * 1.27f;
+        baseGainDB += level > 0.f ? 2.f * tsf_gainToDecibels(level) : -120.f;
+        basePitchTC += drumShift(drum, DP_COARSE_TUNE) * 100 + drumShift(drum, DP_FINE_TUNE) * (100.0 / 64.0);
+        if (drum[DP_PAN] != 255) { /* where it is; the two sides of a stereo sound both move */
+            basePan = (fabsf(basePan) < 0.45f ? 0.f : basePan) + drumShift(drum, DP_PAN) / 127.f;
+        }
+    }
     applyChannelGainToVoice(voice, baseGainDB, ch);
 
-    double basePitchTC = tsf_region_cents(rg, key);
-
-    voice->pitchInputTimecents = basePitchTC + ch->pitchSemis * 100.0;
+    voice->pitchInputTimecents = basePitchTC + channelPitch(ch, key) * 100.0;
     voice->pitchOutputFactor = info->pitchOutputFactor;
     voice->pitchRatio = tsf_timecents2Secsd(voice->pitchInputTimecents) * info->pitchOutputFactor;
     voice->sourceSamplePosition = rg->offset;
@@ -133,24 +142,27 @@ static void voiceInitFromRegion(struct tsf_voice *voice, int key, int channelIdx
 
     tsf_voice_envelope_setup(&voice->ampenv, &rg->ampenv, key, TSF_TRUE, sf->outSampleRate);
     tsf_voice_envelope_setup(&voice->modenv, &rg->modenv, key, TSF_FALSE, sf->outSampleRate);
-    voice->ampenv.sends = channelSends(ch, rg);
+    voice->ampenv.sends = channelSends(ch, rg, key);
     voice->lowpass = info->lowpass;
     tsf_voice_lfo_setup(&voice->modlfo, rg->delayModLFO, rg->freqModLFO, sf->outSampleRate);
     tsf_voice_lfo_setup(&voice->viblfo, rg->delayVibLFO, rg->freqVibLFO, sf->outSampleRate);
+    if (drum || channelShapes(ch)) {
+        channelShapeVoice(voice, ch, drum);
+    }
 
     if (vtOut) {
         vtOut->baseGainDB = baseGainDB;
-        vtOut->basePan = info->pan;
+        vtOut->basePan = basePan;
         vtOut->basePitchTC = basePitchTC;
         vtOut->baseFilterCutoff = info->baseFilterCutoff;
         vtOut->baseFilterQInv = info->baseFilterQInv;
-        if (ch->panOffset != 0.f) {
+        if (ch->panOffset != 0.f || ch->balance != 8192 || basePan != info->pan) {
             applyChannelPanToVoice(voice, vtOut, ch);
         } else {
             voice->panFactorLeft = info->panLeft;
             voice->panFactorRight = info->panRight;
         }
-        if (ch->cutoff != 64 || ch->resonance != 64) {
+        if (ch->cutoff != 64 || ch->resonance != 64 || drum) {
             applyChannelFilterToVoice(voice, vtOut, ch, 1);
         }
     } else {
@@ -195,6 +207,64 @@ static int startRegionVoice(int key, VoiceSlot *slot, const RegionInfo *info, in
     return voiceIdx;
 }
 
+/* ---------- portamento ---------- */
+/* Seconds for three octaves, for some values of CC5: what an SC-55 is said to take */
+static float glideSeconds(float time) {
+    static const struct { float at, sec; } table[] = { { 0, 0.f }, { 1, 0.006f }, { 2, 0.023f }, { 4, 0.05f }, { 8, 0.11f }, { 16, 0.25f }, { 32, 0.5f }, { 64, 2.06f },
+                                                       { 80, 4.2f }, { 96, 8.4f }, { 112, 19.5f }, { 120, 40.f }, { 124, 80.f }, { 128, 480.f } };
+    int i = 1;
+    while (table[i].at < time) {
+        i++;
+    }
+    return table[i - 1].sec + (table[i].sec - table[i - 1].sec) * (time - table[i - 1].at) / (table[i].at - table[i - 1].at);
+}
+
+static void glideVoice(int key, const VoiceGlide *g) {
+    struct tsf_voice *voice = &audioEngine.soundFont->voices[g->voice];
+    voice->pitchInputTimecents = audioEngine.voiceTiming[g->voice].basePitchTC + channelPitch(&audioEngine.channels[voice->playingChannel & 15], key) * 100.0 + g->cents;
+    voice->pitchRatio = tsf_timecents2Secsd(voice->pitchInputTimecents) * voice->pitchOutputFactor;
+}
+
+/* The voices of a slot that was just started begin at another pitch, glideCents away. They go to theirs in steps of a block, as bends do */
+static void startGlide(int key, const VoiceSlot *slot) {
+    float cents = audioEngine.glideCents[key], seconds = glideSeconds(audioEngine.channels[slot->channel].portamentoTime / 128.f);
+    if (seconds <= 0.f) {
+        return;
+    }
+    float step = 3600.f / seconds * BLOCK / RATE;
+    for (int i = 0; i < slot->numVoices; i++) {
+        if (audioEngine.numKeyGlides[key] == KEY_GLIDES) { /* the oldest one arrives early */
+            VoiceGlide *first = audioEngine.keyGlides[key];
+            first->cents = 0.f;
+            if (audioEngine.voiceOwner[first->voice] == first->tag) {
+                glideVoice(key, first);
+            }
+            memmove(first, first + 1, --audioEngine.numKeyGlides[key] * sizeof *first);
+        }
+        VoiceGlide *g = &audioEngine.keyGlides[key][audioEngine.numKeyGlides[key]++];
+        *g = (VoiceGlide){ slot->voiceIndices[i], slot->tag, cents, step };
+        glideVoice(key, g);
+        audioEngine.voiceLoop[g->voice].retryAt = audioEngine.renderSerial + (uint32_t)fminf(fabsf(cents) / step, 1e8f) + 2; /* not merged before it is there */
+    }
+}
+
+/* Every block, after the changes of the channels */
+static void tendGlides(int key) {
+    int kept = 0;
+    for (int i = 0; i < audioEngine.numKeyGlides[key]; i++) {
+        VoiceGlide g = audioEngine.keyGlides[key][i];
+        if (audioEngine.voiceOwner[g.voice] != g.tag) {
+            continue;
+        }
+        g.cents = g.cents > 0.f ? fmaxf(g.cents - g.step, 0.f) : fminf(g.cents + g.step, 0.f);
+        glideVoice(key, &g);
+        if (g.cents != 0.f) {
+            audioEngine.keyGlides[key][kept++] = g;
+        }
+    }
+    audioEngine.numKeyGlides[key] = (uint8_t)kept;
+}
+
 static int startVoiceSlotOnChannel(int key, int channelIdx, int velocity, float gain,
                                    VoiceSlot *slot, int delaySamples, double advanceSamples) {
     slot->numVoices = 0;
@@ -221,6 +291,9 @@ static int startVoiceSlotOnChannel(int key, int channelIdx, int velocity, float 
         if (velocity >= rg->lovel && velocity <= rg->hivel && startRegionVoice(key, slot, kr->regions[i], velocity, gain, delaySamples, advanceSamples) < 0) {
             break;
         }
+    }
+    if (audioEngine.glideCents[key] != 0.f) {
+        startGlide(key, slot);
     }
     return slot->numVoices;
 }
@@ -377,7 +450,7 @@ static int buildPresetCache(tsf *sf, int layers) {
             for (int k = rg->lokey; k <= rg->hikey && k < 128; k++) {
                 cache->keyRegions[k].count++;
                 if (!cache->exclusive[k]) {
-                    cache->exclusive[k] = (uint8_t)rg->group;
+                    cache->exclusive[k] = (uint8_t)(rg->group == 255 ? 254 : rg->group); /* 255 is mono, see findGlides */
                 }
                 totalKeyRegEntries++;
                 for (int v = rg->lovel; v <= rg->hivel && v < 128; v++) {
@@ -447,13 +520,14 @@ static void setupVoicePool(void) {
         kr->lastStartClock = 0;
         audioEngine.freeVoiceTop[i] = 0;
         audioEngine.activeVoiceCount[i] = 0;
+        audioEngine.numKeyGlides[i] = 0;
         resetKeyDsp(i);
     }
     freePresetCache();
     audioEngine.voicesPerKey = 0;
 
     if (!audioEngine.soundFont) {
-        resetAllChannels();
+        resetAllChannels(SYSTEM_ANY);
         return;
     }
 

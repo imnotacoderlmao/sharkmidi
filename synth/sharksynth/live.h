@@ -15,7 +15,11 @@
 #define LIVE_SPARE 0.001            // seconds the end of a slice stays behind the clock at least
 #define LIVE_BEHIND 0.06            // ... and at most: the synth was held up, what has piled up is played at once
 #define LIVE_REBASE 64.0            // seconds after which the positions start from 0 again, as floats they would get too coarse
-#define LIVE_RESET 0xFFu            // system reset, as in midi
+#define LIVE_RESET 0xFFu            // system reset, as in midi. the next byte is a SYSTEM_...
+// what a sysex sets goes through the queue as these, midi leaves them undefined. the other 24 bits:
+#define LIVE_PARAM 0xF4u            // value 14 bits, channel 4, which one
+#define LIVE_MASTER 0xF5u           // value 14 bits, which one
+#define LIVE_DRUM 0xFDu             // value 12 bits, key 7, drum map
 
 // ---- time ----
 // the counter of the cpu where it runs evenly (about 15 ns a tick, and quicker to read than the clock), else the clock. an event has the lower 32 bits
@@ -157,6 +161,19 @@ static inline void liveSend(uint32_t message)
     live_push(q, tick, message);
 }
 
+// an event of a sysex, see params.h
+static void live_event(float sec, int type, int channel, int cc, int value)
+{
+    (void)sec;
+    const uint32_t v = (uint32_t)value << 8, ch = (uint32_t)channel, n = (uint32_t)cc;
+    if (type == MIDI_EV_SYS_RESET) liveSend(LIVE_RESET | v);
+    else if (type == MIDI_EV_CC) liveSend(0xB0 | ch | n << 8 | v << 8);
+    else if (type == MIDI_EV_PROGRAM) liveSend(0xC0 | ch | v);
+    else if (type == MIDI_EV_PARAM) liveSend(LIVE_PARAM | v | ch << 22 | n << 26);
+    else if (type == MIDI_EV_MASTER) liveSend(LIVE_MASTER | v | n << 22);
+    else if (type == MIDI_EV_DRUM) liveSend(LIVE_DRUM | v | n << 20 | ch << 27);
+}
+
 static void* live_grow(void* p, uint32_t* cap, uint32_t need, size_t size)
 {
     if (need < *cap) return p;
@@ -247,12 +264,16 @@ static FeedSlice* live_make_slice(uint64_t to)
                 }
                 // fall through
             case 0x80: live_release(ck, sec, &numLate); break;
+            case 0xA0: feed_event(when, MIDI_EV_KEY_PRESSURE, (int)ch, (int)a, (int)b); break;
             case 0xB0: feed_event(when, MIDI_EV_CC, (int)ch, (int)a, (int)b); break;
             case 0xC0: feed_event(when, MIDI_EV_PROGRAM, (int)ch, 0, (int)a); break;
             case 0xD0: feed_event(when, MIDI_EV_PRESSURE, (int)ch, 0, (int)a); break;
             case 0xE0: feed_event(when, MIDI_EV_PITCH, (int)ch, 0, (int)(a | b << 7)); break;
             case 0xF0:
-                if (status == LIVE_RESET) feed_event(when, MIDI_EV_SYS_RESET, 0, 0, 0);
+                if (status == LIVE_RESET) feed_event(when, MIDI_EV_SYS_RESET, 0, 0, (int)a);
+                else if (status == LIVE_PARAM) feed_event(when, MIDI_EV_PARAM, message >> 22 & 15, message >> 26, message >> 8 & 0x3FFF);
+                else if (status == LIVE_MASTER) feed_event(when, MIDI_EV_MASTER, 0, message >> 22 & 127, message >> 8 & 0x3FFF);
+                else if (status == LIVE_DRUM) feed_event(when, MIDI_EV_DRUM, message >> 27 & 3, message >> 20 & 127, message >> 8 & 0xFFF);
                 break;
             }
         }

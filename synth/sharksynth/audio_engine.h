@@ -39,7 +39,9 @@ static void seekAudioTo(int64_t tick, double sec, unsigned epoch) {
     audioEngine.pos = sec;
     audioEngine.epoch = epoch;
     stampStop();
-    resetAllChannels();
+    resetAllChannels(SYSTEM_ANY);
+    audioEngine.masterNow[0] = -1.f;
+    memset(audioEngine.lastKey, 0, sizeof audioEngine.lastKey);
     audioEngine.hasNextMidiEvent = 0;
     audioEngine.feedGen = feedRequest(tick);
     if (audioEngine.nextSlice) {
@@ -298,11 +300,13 @@ static void audioInitCore(int numWorkers) {
     audioEngine.regionsPerSlot = 1;
     audioEngine.playTarget = audioEngine.leastTarget = 2048;
     effects.applied = 1;
+    effects.rate = CHORUS_HZ * CHORUS_STEP / RATE;
     effects.plateRest = effects.chorusRest = RATE;
     tsf_releaseKill = powf(10.f, (float)SHARKSYNTH_RELEASE_DB_THRESH / 20.f);
     audioEngine.cmdMutex = SDL_CreateMutex();
     audioEngine.workerDone = SDL_CreateSemaphore(0);
-    resetAllChannels();
+    audioEngine.masterNow[0] = -1.f;
+    resetAllChannels(SYSTEM_ANY);
 
 #if defined(TSF_HAVE_AVX2_DISPATCH)
     tsf_has_avx2 = __builtin_cpu_supports("avx2") && __builtin_cpu_supports("fma"); /* before several threads ask for it */

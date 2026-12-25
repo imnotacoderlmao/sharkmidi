@@ -64,9 +64,31 @@ static inline float limiterRelax(LimiterRelease *r, float gain, float needed) {
     return recovered > relaxed ? recovered : relaxed;
 }
 
+/* What a midi sets for everything: volume and balance. It gets there within the block. */
+static void applyMaster(float *stereo, int frames) {
+    float volume = audioEngine.master[MP_VOLUME] / 16383.f, balance = audioEngine.master[MP_BALANCE], *now = audioEngine.masterNow;
+    volume *= volume;
+    float to[2] = { balance > 8192.f ? volume * (16383.f - balance) / 8191.f : volume, balance < 8192.f ? volume * balance / 8192.f : volume };
+    if (now[0] < 0.f) {
+        now[0] = to[0];
+        now[1] = to[1];
+    }
+    for (int e = 0; e < 2; e++) {
+        float from = now[e], step = (to[e] - from) / frames;
+        now[e] = to[e];
+        if (from == 1.f && to[e] == 1.f) {
+            continue;
+        }
+        for (int i = 0; i < frames; i++) {
+            stereo[i * 2 + e] *= from + step * (i + 1);
+        }
+    }
+}
+
 /* Master volume, then the compressor and the limiter */
 static void applyOutputLimiter(float *stereo, int frames) {
     const float thresh = LIM_THRESH;
+    applyMaster(stereo, frames);
     if (audioEngine.bypassLimiter) {
         for (int i = 0; i < frames * 2; i++) {
             stereo[i] *= audioSettings.volume;

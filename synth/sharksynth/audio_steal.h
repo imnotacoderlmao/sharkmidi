@@ -594,12 +594,87 @@ static void findExclusiveNotes(void) {
     }
 }
 
+/* Portamento and mono: these depend on the order of a channel's notes over all keys. Before the keys are handled, after findExclusiveNotes. */
+typedef struct { float at; uint8_t key, channel; } OrderedNote;
+static int orderedNoteCompare(const void *a, const void *b) {
+    const OrderedNote *x = a, *y = b;
+    return x->at < y->at ? -1 : x->at > y->at ? 1 : x->key - y->key;
+}
+static void findGlides(void) {
+    static OrderedNote order[MAX_GLIDES];
+    int count = 0, watched = 0;
+    float newest[16];
+    for (int c = 0; c < 16; c++) {
+        const ChannelState *ch = &audioEngine.channels[c];
+        watched |= (ch->portamento || ch->legato || ch->params[CP_MONO] || ch->glideFrom != 255) << c;
+        newest[c] = -1.f;
+    }
+    audioEngine.numGlides = 0;
+    for (int key = 0; key < 128; key++) {
+        const KeyTrack *track = &audioEngine.song->keys[key];
+        for (uint32_t i = 0; i < track->len; i++) {
+            const Note *note = &track->notes[i];
+            int c = noteChannel(note);
+            if (noteVelocity(note) <= audioSettings.minVelocity) {
+                continue;
+            }
+            if (watched >> c & 1 && count < MAX_GLIDES) {
+                order[count++] = (OrderedNote){ note->at, (uint8_t)key, (uint8_t)c };
+            } else if (note->at >= newest[c]) {
+                newest[c] = note->at;
+                audioEngine.lastKey[c] = (uint8_t)(key + 1);
+            }
+        }
+    }
+    qsort(order, (size_t)count, sizeof *order, orderedNoteCompare);
+    for (int i = 0; i < count; i++) {
+        int c = order[i].channel, key = order[i].key;
+        ChannelState *ch = &audioEngine.channels[c];
+        int from = ch->glideFrom != 255 ? ch->glideFrom : ch->portamento ? audioEngine.lastKey[c] - 1 : -1;
+        ch->glideFrom = 255;
+        if (from >= 0 && from != key && ch->portamentoTime) {
+            audioEngine.glides[audioEngine.numGlides].at = order[i].at;
+            audioEngine.glides[audioEngine.numGlides].key = (uint8_t)key;
+            audioEngine.glides[audioEngine.numGlides].channel = (uint8_t)c;
+            audioEngine.glides[audioEngine.numGlides++].from = (uint8_t)from;
+        }
+        if ((ch->params[CP_MONO] || ch->legato) && audioEngine.numCuts < MAX_CUTS) {
+            double offset = ceil(order[i].at * (double)RATE / audioEngine.blockSpeed);
+            audioEngine.cuts[audioEngine.numCuts].clock = audioEngine.sampleClock + (offset > 0.0 ? (long long)offset : 0);
+            audioEngine.cuts[audioEngine.numCuts].exclusive = 255;
+            audioEngine.cuts[audioEngine.numCuts++].channel = (uint8_t)c;
+        }
+        audioEngine.lastKey[c] = (uint8_t)(key + 1);
+    }
+}
+
+/* Cents from the pitch of a note to where it starts, 0: it does not glide */
+static float glideOfNote(int key, int channelIdx, double offset) {
+    for (int i = 0; i < audioEngine.numGlides; i++) {
+        if (audioEngine.glides[i].key == key && audioEngine.glides[i].channel == channelIdx && fabs(audioEngine.glides[i].at * (double)RATE / audioEngine.blockSpeed - offset) < KMIN) {
+            return (audioEngine.glides[i].from - key) * 100.f;
+        }
+    }
+    return 0.f;
+}
+
 /* Ends the key's sounds that a later note of their exclusive class cuts off in this block. */
 static void applyExclusiveNotes(int key) {
     KeyVoiceRing *ring = &audioEngine.keyRings[key];
     for (int i = 0; i < ring->count; i++) {
         VoiceSlot *slot = &ring->slots[i];
         int offset = INT32_MAX;
+        int mono = INT32_MAX;
+        for (int c = 0; c < audioEngine.numCuts; c++) {
+            if (audioEngine.cuts[c].exclusive == 255 && audioEngine.cuts[c].channel == slot->channel && audioEngine.cuts[c].clock > slot->startClock) {
+                int at = (int)(audioEngine.cuts[c].clock - audioEngine.sampleClock);
+                mono = at < mono ? at : mono;
+            }
+        }
+        if (mono != INT32_MAX) {
+            slotQuickFadeAt(slot, mono < audioEngine.blockFrames - 1 ? mono : audioEngine.blockFrames - 1, TAIL_MAX);
+            continue;
+        }
         for (int c = 0; c < audioEngine.numCuts && slot->exclusive; c++) {
             if (audioEngine.cuts[c].exclusive == slot->exclusive && audioEngine.cuts[c].channel == slot->channel && audioEngine.cuts[c].clock > slot->startClock) {
                 int at = (int)(audioEngine.cuts[c].clock - audioEngine.sampleClock);
@@ -695,7 +770,7 @@ static void syncKeyChannelStates(int key) {
             slotReleaseAt(slot, 0);
             keyRingHeapUpdate(ring, i);
         }
-        if (ch->dirtyGain || ch->dirtyPan || ch->dirtySends || ch->dirtyPitch || ch->dirtyFilter || ch->dirtyVibrato) {
+        if (ch->dirtyGain || ch->dirtyPan || ch->dirtySends || ch->dirtyPitch || ch->dirtyFilter || ch->dirtyVibrato || ch->dirtyRelease) {
             for (int j = 0; j < slot->numVoices; j++) {
                 if (!slotVoiceValid(slot, j)) {
                     continue;
@@ -706,7 +781,11 @@ static void syncKeyChannelStates(int key) {
                 applyChannelChangesToVoice(voice, vt, ch); /* loopSyncChannels has done the same to the groups, so merged voices can stay */
                 if (ch->dirtyVibrato) {
                     loopLeave(vi);
-                    voice->vibToPitch = channelVibrato(ch, voice->region);
+                    voice->vibToPitch = channelVibrato(ch, voice->region, key);
+                    channelVibratoRate(voice, ch);
+                }
+                if (ch->dirtyRelease && !slot->isReleasing) {
+                    voice->ampParams.release = channelRelease(ch, voice->region);
                 }
                 if (ch->dirtyFilter) {
                     loopLeave(vi);
@@ -770,6 +849,10 @@ static void slotEndAtLeast(int key, VoiceSlot *slot, int channelIdx, NoteEnd end
 static void emitNoteEvent(int key, int channelIdx, int velocity, float gain, NoteEnd end,
                           double offsetFloat, int mergedAdd, int *trigsLeft) {
     channelIdx &= 15;
+    if (audioEngine.channels[channelIdx].soft) { /* quieter, and duller where the sound depends on the velocity */
+        velocity = (velocity * 13 + 8) / 16;
+    }
+    audioEngine.glideCents[key] = audioEngine.numGlides ? glideOfNote(key, channelIdx, offsetFloat) : 0.f;
     int offset;
     if (offsetFloat <= 0.0) {
         offset = 0;
@@ -1013,6 +1096,9 @@ static void advanceKeyNotes(int key) {
         if (audioEngine.dirtyChannelMask) {
             syncKeyChannelStates(key);
         }
+        if (audioEngine.numKeyGlides[key]) {
+            tendGlides(key);
+        }
         endOpenNotes(key);
         fuseQuietReleasedSlots(key);
         keyFitLayers(key);
@@ -1038,7 +1124,7 @@ static void advanceKeyNotes(int key) {
                 if (vel <= audioSettings.minVelocity) {
                     continue;
                 }
-                if (ch == 9 && !audioEngine.hasDrumKit) {
+                if (audioEngine.channels[ch].presetIndex < 0) {
                     continue;
                 }
                 emitNoteEvent(key, ch, vel, 1.f, end, firstOffset, 0, &trigsLeft);
@@ -1077,7 +1163,7 @@ static void advanceKeyNotes(int key) {
             int vel = noteVelocity(note);
             int ch = noteChannel(note);
             float endSec = takeNoteEnd(note, started).sec;
-            if (vel <= audioSettings.minVelocity || (ch == 9 && !audioEngine.hasDrumKit)) {
+            if (vel <= audioSettings.minVelocity || (audioEngine.channels[ch].presetIndex < 0)) {
                 if (scanned >= BUCKET_SCAN_CAP) { i++; break; }
                 continue;
             }
@@ -1181,6 +1267,10 @@ static void advanceSongBlock(int frames) {
     audioEngine.numCuts = 0;
     if (audioEngine.soundFont && audioEngine.voicesPerKey) {
         findExclusiveNotes();
+        audioEngine.numGlides = 0;
+        if (atomic_load_explicit(&input.glides, memory_order_relaxed)) {
+            findGlides();
+        }
     }
 
     audioEngine.numIngestKeys = 0;

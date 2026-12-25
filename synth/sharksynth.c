@@ -98,8 +98,7 @@ static void use_fonts(void)
     if (font || !settings.numFonts) postAudioCommand((AudioCommand){ .type = AUDIO_CMD_SF, .ptr = font }, 1);
 }
 
-static float masterVolume = 1.f;
-static void set_volume(void) { audioSettings.volume = settings_volume() * masterVolume; }
+static void set_volume(void) { audioSettings.volume = settings_volume(); }
 
 static void engine_stop(void)
 {
@@ -187,14 +186,7 @@ EXPORT void CALL ResetKDMAPIStream(void) { liveSend(LIVE_RESET); }
 
 static void send_long(const uint8_t* m, uint32_t n)
 {
-    if (!m) return;
-    if (sysex_is_reset(m, (int32_t)n)) liveSend(LIVE_RESET);
-    else if (n >= 8 && m[0] == 0xF0 && m[1] == 0x7F && m[3] == 4 && m[4] == 1) // master volume
-    {
-        masterVolume = (float)((m[6] & 127) << 7 | (m[5] & 127)) / 16383.f;
-        masterVolume *= masterVolume;
-        set_volume();
-    }
+    if (m) sysex_events(m, (int32_t)n, 0.f, live_event);
 }
 
 #if defined(_WIN32) || defined(_WIN64)

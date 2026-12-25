@@ -28,6 +28,7 @@ static atomic_int effectsEnabled = 1;
 
 static struct {
     int applied;                          /* effectsEnabled, as far as the channels know */
+    float reverbLevel, reverbTime, chorusLevel, chorusRate, chorusDepth; /* what a midi sets: parts of the values above, 1 is as they are */
     /* reverb */
     float plate[PLATE_LINES][PLATE_LINE]; /* all written at the same position */
     unsigned at;
@@ -37,6 +38,7 @@ static struct {
     float line[BLOCK + 512];              /* the last 512 samples, then this block */
     float last[3];
     long long clock;
+    double turn, rate;                    /* where the delays are in their cycle at step 0, and cycles per step */
     int chorusRest;
 } effects; /* starts in audioInitCore, like audioEngine */
 
@@ -60,8 +62,11 @@ static void reverbRun(const float *in, float *out, int frames) {
     const int in1 = PLATE_SAMPLES(142), in2 = PLATE_SAMPLES(107), in3 = PLATE_SAMPLES(379), in4 = PLATE_SAMPLES(277);
     const int apL1 = PLATE_SAMPLES(672), delayL1 = PLATE_SAMPLES(4453), apL2 = PLATE_SAMPLES(1800), delayL2 = PLATE_SAMPLES(3720);
     const int apR1 = PLATE_SAMPLES(908), delayR1 = PLATE_SAMPLES(4217), apR2 = PLATE_SAMPLES(2656), delayR2 = PLATE_SAMPLES(3163);
-    const float decay = 0.2f + 0.78f * REVERB_ROOM;
-    const float wet = REVERB_LEVEL / (1.f + 0.2f * REVERB_WIDTH), same = wet * (0.5f + 0.5f * REVERB_WIDTH), other = wet * (0.5f - 0.5f * REVERB_WIDTH);
+    float decay = 0.2f + 0.78f * REVERB_ROOM;
+    if (effects.reverbTime != 1.f) {
+        decay = fminf(powf(decay, 1.f / effects.reverbTime), 0.97f);
+    }
+    const float wet = REVERB_LEVEL * effects.reverbLevel / (1.f + 0.2f * REVERB_WIDTH), same = wet * (0.5f + 0.5f * REVERB_WIDTH), other = wet * (0.5f - 0.5f * REVERB_WIDTH);
     float (*P)[PLATE_LINE] = effects.plate, dampL = effects.dampL, dampR = effects.dampR, loudest = 0.f;
     unsigned at = effects.at;
 
@@ -124,8 +129,14 @@ static void chorusRun(const float *in, float *out, int frames) {
     if (!effectAwake(in, frames, &effects.chorusRest, 512)) {
         return;
     }
-    const int depth = (int)(CHORUS_DEPTH_MS / 1000.0 * RATE) / 2;
-    const float wet = CHORUS_LEVEL / 3.f, same = wet * 5.5f, other = wet * -4.5f;
+    const int depth = (int)(fmin(CHORUS_DEPTH_MS * effects.chorusDepth, 10.0) / 1000.0 * RATE) / 2; /* 512 samples are kept */
+    const double rate = CHORUS_HZ * effects.chorusRate * CHORUS_STEP / RATE;
+    if (rate != effects.rate) { /* go on from where they are */
+        double steps = (double)(clock / CHORUS_STEP);
+        effects.turn = fmod(effects.turn + fmod(steps * effects.rate, 1.0) - fmod(steps * rate, 1.0) + 1.0, 1.0);
+        effects.rate = rate;
+    }
+    const float wet = CHORUS_LEVEL * effects.chorusLevel / 3.f, same = wet * 5.5f, other = wet * -4.5f;
     float *line = effects.line, copy[3][BLOCK];
     memcpy(line + 512, in, (size_t)frames * sizeof(float));
     for (int v = 0; v < 3; v++) {
@@ -135,7 +146,7 @@ static void chorusRun(const float *in, float *out, int frames) {
             if (i == next) { /* a new position each time the clock passes a multiple of CHORUS_STEP */
                 long long now = clock + i, step = now / CHORUS_STEP;
                 int late = (int)(now % CHORUS_STEP);
-                double swing = sin(6.283185307179586 * (fmod((double)(step + 1) * (CHORUS_HZ * CHORUS_STEP / RATE), 1.0) + v / 3.0));
+                double swing = sin(6.283185307179586 * (fmod((double)(step + 1) * rate, 1.0) + effects.turn + v / 3.0));
                 double position = 512 + i - late - (1 + depth) + swing * depth;
                 int whole = (int)position;
                 fraction = (float)(position - whole);
