@@ -212,10 +212,17 @@ static inline const uint8_t* ev_base(EvReader* r, int64_t from, int64_t to)
 void ev_reader_free(EvReader* r);
 int Events_Present(void);
 // compression while the parser writes the stream (see midistorage.c)
+#define EV_ROOM (EV_BLOCK + (64 << 10) + 16) // bytes in buf: a block, and what can be written past its end before it is handed over
+typedef struct
+{
+    uint8_t* buf;                           // for the one that writes
+    uint8_t* packed;
+    void* cctx;
+} EvWriter;
 int Events_Begin(int64_t bytes);
-void Events_Mark(int64_t doneBytes);
-void Events_Work(void);
-int Events_End(void);
+void Events_Put(EvWriter* w, const uint8_t* p, int64_t from, int64_t to);
+void Events_End(void);
+void ev_writer_free(EvWriter* w);
 void Events_Free(void);
 #else
 typedef struct { int unused; } EvReader;

@@ -10,6 +10,7 @@
 #ifndef UNDER_BYTES
 #define UNDER_BYTES (64 << 10)
 #endif
+#define UNDER_TAKE 4                    // parts a thread takes at once, as many as a compressed block of the events has
 typedef struct { int64_t on, to; } UnderNote;
 static int64_t* unMark;         // where the marks are, always the start of a tick group. the first is 0
 static int64_t unMarks;
@@ -79,14 +80,15 @@ typedef struct
     int64_t seenCap, offCap, gapCap;
     EvReader reader;
 } UnderThread;
+typedef struct { uint32_t held, offs, ends; } UnderSlot; // of a key, track and channel. held: notes that sound. ends: the next note off of this part + 1, offs: how many there are
 typedef struct
 {
     UnderPart* part; UnderThread* thread;
     int64_t first, count, next, nextKey;
     int32_t* block;                     // track << 4 | channel to its slots, -1: no note so far
-    uint32_t blocks, room;              // how many there are, and that held, offs and ends have slots for
+    uint32_t blocks, room;              // how many there are, and that state has room for
     pthread_mutex_t lock;
-    uint32_t *held, *offs, *ends;       // per slot: notes that sound. ends: the next note off of this part + 1, offs: how many there are
+    UnderSlot* state;                   // room for each key, so that what a key needs is together
     UnderOpen* live[128]; int64_t lives[128], liveCap[128], noteCap[128];
 } UnderWork;
 
@@ -272,13 +274,15 @@ static void under_parts(void* ctx, int i, int parts)
 {
     (void)parts;
     UnderWork* w = ctx;
-    for (int64_t p; (p = parallel_next(&w->next, 1)) < w->count;)
-        under_part(w, &w->thread[i], &w->part[p], unMark[w->first + p], w->first + p + 1 < unMarks ? unMark[w->first + p + 1] : tmTotalBytes);
+    for (int64_t q; (q = parallel_next(&w->next, UNDER_TAKE)) < w->count;)
+        for (int64_t p = q; p < MIN(q + UNDER_TAKE, w->count); p++)
+            under_part(w, &w->thread[i], &w->part[p], unMark[w->first + p], w->first + p + 1 < unMarks ? unMark[w->first + p + 1] : tmTotalBytes);
 }
 
 static void under_key(UnderWork* w, uint32_t key)
 {
     int64_t have = unCount[key];
+    UnderSlot* const state = w->state + (size_t)key * w->room;
     for (int64_t p = 0; p < w->count; p++)
     {
         const UnderPart* u = &w->part[p];
@@ -290,12 +294,12 @@ static void under_key(UnderWork* w, uint32_t key)
         int64_t left = 0; // notes that end in this part
         for (int64_t i = offs; i-- > 0;)
         {
-            const uint32_t slot = off[i].slot;
-            const uint32_t before = MIN(w->offs[slot], w->held[slot]);
-            w->offs[slot] += off[i].count;
-            left += MIN(w->offs[slot], w->held[slot]) - before;
-            off[i].next = w->ends[slot];
-            w->ends[slot] = (uint32_t)i + 1;
+            UnderSlot* const s = &state[off[i].slot >> 7];
+            const uint32_t before = MIN(s->offs, s->held);
+            s->offs += off[i].count;
+            left += MIN(s->offs, s->held) - before;
+            off[i].next = s->ends;
+            s->ends = (uint32_t)i + 1;
         }
         UnderOpen* live = w->live[key];
         int64_t n = w->lives[key], at = n;
@@ -307,15 +311,16 @@ static void under_key(UnderWork* w, uint32_t key)
         {
             UnderOpen o = live[i];
             uint32_t end = UNDER_ON;
-            for (uint32_t e; o.count > 0 && (e = w->ends[o.slot]);)
+            UnderSlot* const s = &state[o.slot >> 7];
+            for (uint32_t e; o.count > 0 && (e = s->ends);)
             {
                 UnderOff* f = &off[e - 1];
                 const uint32_t ends = MIN(o.count, f->count);
                 o.count -= ends;
                 f->count -= ends;
-                w->held[o.slot] -= ends;
+                s->held -= ends;
                 left -= ends;
-                if (f->count == 0) w->ends[o.slot] = f->next;
+                if (f->count == 0) s->ends = f->next;
                 if (o.count == 0) end = f->end;
             }
             if (o.count > 0) live[--at] = o;
@@ -336,11 +341,11 @@ static void under_key(UnderWork* w, uint32_t key)
         const int64_t from = i + 1; // nothing below this ended
         if (at > from) memmove(live + from, live + at, (size_t)(n - at) * sizeof(UnderOpen));
         n -= at - from;
-        for (int64_t j = 0; j < offs; j++) w->offs[off[j].slot] = w->ends[off[j].slot] = 0; // the ones that are left had no note
+        for (int64_t j = 0; j < offs; j++) state[off[j].slot >> 7].offs = state[off[j].slot >> 7].ends = 0; // the ones that are left had no note
         const UnderOpen* open = u->open + u->openAt[key];
         w->live[key] = live = under_room(live, &w->liveCap[key], n + opens, sizeof(UnderOpen));
         if (opens > 0) memcpy(live + n, open, (size_t)opens * sizeof(UnderOpen));
-        for (int64_t j = 0; j < opens; j++) w->held[open[j].slot] += open[j].count;
+        for (int64_t j = 0; j < opens; j++) state[open[j].slot >> 7].held += open[j].count;
         w->lives[key] = n + opens;
     }
     unCount[key] = have;
@@ -371,10 +376,13 @@ static void under_make(void)
         off = c.off;
     }
     UnderWork w = {.block = (int32_t*)malloc((size_t)MAX(trackAmount, 1) * 16 * sizeof(int32_t)), .lock = PTHREAD_MUTEX_INITIALIZER};
-    const int threads = parallel_max(), most = 2 * threads;
+    const int threads = parallel_max(), most = UNDER_TAKE * threads;
     w.part = (UnderPart*)calloc((size_t)most, sizeof(UnderPart));
     w.thread = (UnderThread*)calloc((size_t)threads, sizeof(UnderThread));
     if (!w.block || !w.part || !w.thread) grid_oom();
+#ifdef ZSTD_EVENTS
+    for (int i = 0; i < threads; i++) w.thread[i].reader.winBlocks = 2; // what comes after that is for the other threads
+#endif
     memset(w.block, 0xFF, (size_t)MAX(trackAmount, 1) * 16 * sizeof(int32_t));
     for (w.first = 0; w.first < unMarks; w.first += w.count)
     {
@@ -382,13 +390,14 @@ static void under_make(void)
         const int64_t fit = MAX(1, (int64_t)(256 << 20) / ((int64_t)MAX(w.blocks, 1) * 128 * (int64_t)sizeof(uint32_t)));
         w.count = MIN(most, unMarks - w.first);
         w.next = w.nextKey = 0;
-        parallel_run((int)MIN(MIN(threads, w.count), fit), under_parts, &w);
+        parallel_run((int)MIN(MIN(threads, (w.count + UNDER_TAKE - 1) / UNDER_TAKE), fit), under_parts, &w);
         if (w.blocks > w.room)
         {
             const uint32_t room = MAX(w.blocks, MIN(2 * w.room, (uint32_t)MAX(trackAmount, 1) * 16));
-            w.held = under_slots(w.held, w.room, room);
-            w.offs = under_slots(w.offs, w.room, room);
-            w.ends = under_slots(w.ends, w.room, room);
+            UnderSlot* state = (UnderSlot*)under_temp(NULL, 0, (size_t)room * 128 * sizeof(UnderSlot));
+            for (size_t k = 0; k < 128 && w.room; k++) memcpy(state + k * room, w.state + k * w.room, w.room * sizeof(UnderSlot));
+            under_done(w.state, w.room, 128 * sizeof(UnderSlot));
+            w.state = state;
             w.room = room;
         }
         parallel_run(threads, under_keys, &w);
@@ -416,9 +425,7 @@ static void under_make(void)
         if (fits) unNote[k] = fits;
     }
     free(w.part); free(w.thread); free(w.block);
-    under_done(w.held, w.room, 128 * sizeof(uint32_t));
-    under_done(w.offs, w.room, 128 * sizeof(uint32_t));
-    under_done(w.ends, w.room, 128 * sizeof(uint32_t));
+    under_done(w.state, w.room, 128 * sizeof(UnderSlot));
     pthread_mutex_destroy(&w.lock);
 }
 #endif

@@ -66,12 +66,7 @@ int64_t TimeSig_MeasureStart(int64_t measure)
 #include <stdlib.h>
 #include <string.h>
 #include <stdint.h>
-#include <time.h>
 #include <stdatomic.h>
-#if !defined(_WIN32) && !defined(_WIN64)
-#include <sys/mman.h>
-#include <unistd.h>
-#endif
 #ifndef ZSTD_EVENTS_LEVEL
 #define ZSTD_EVENTS_LEVEL 3
 #endif
@@ -83,8 +78,8 @@ static uint8_t** cblk = NULL;               // cblk[i]: block i compressed
 static uint32_t* csize = NULL;
 static int64_t nblk = 0, totalBytes = 0;
 static _Atomic uint64_t compressedBytes;
-static _Atomic int64_t claimBlk;            // the blocks below this are taken by a thread to compress
-static _Atomic int64_t finalBlk;            // the blocks below this are written and final
+typedef struct { uint8_t* data; _Atomic int64_t bytes; } PartBlock;
+static PartBlock* partBlk = NULL;           // blocks that are written by more than one thread: what is there so far
 
 int Events_Present(void) { return cblk != NULL || eventArr != NULL; }
 
@@ -101,134 +96,98 @@ void Events_Free(void)
     ev_gen++; // the windows of the readers are of the file that is gone
 }
 
-// compresses block i of the raw stream into cblk[i], 0 when that failed (the block is then still raw, and Events_End tries again)
-static int compress_block(ZSTD_CCtx* cctx, uint8_t* tmp, size_t bound, int64_t i)
-{
-    int64_t off = i << EV_BLOCK_SHIFT;
-    size_t len = (size_t)(totalBytes - off < EV_BLOCK ? totalBytes - off : EV_BLOCK);
-    if (!tmp || !cctx) return 0;
-    size_t c = ZSTD_compressCCtx(cctx, tmp, bound, eventArr + off, len, ZSTD_EVENTS_LEVEL);
-    if (ZSTD_isError(c) || c == 0) return 0;
-    uint8_t* keep = (uint8_t*)malloc(c);
-    if (!keep) return 0;
-    memcpy(keep, tmp, c);
-    cblk[i] = keep;
-    csize[i] = (uint32_t)c;
-    atomic_fetch_add_explicit(&compressedBytes, (uint64_t)c, memory_order_relaxed);
-    return 1;
-}
-
-// the parser fills eventArr (bytes long, raw) and compresses what is finished while it goes, so the raw stream never has
-// to exist whole in memory:
-//   Events_Begin(bytes)   before the first byte is written. 0: no memory for the block table, the stream just stays raw
-//   Events_Mark(n)        every byte below n is final (any thread, any time, the largest n counts)
-//   Events_Work()         compresses the blocks that are final and not taken yet, and gives their memory back. any
-//                         thread can call it, whenever it has nothing better to do: the blocks are shared out one at a time
-//   Events_End()          all is written: compresses the rest, frees the raw stream
+// the stream is compressed while the parser writes it, and never whole in memory. every thread of the parser has an EvWriter (it starts as {0}) and
+// writes in its buffer, a block at a time, so that a block is compressed while it is still in the cache:
+//   Events_Begin(bytes)   before the first byte is written. 0: there is no memory for the block table (or nothing to compress), then the parser has to
+//                         write all of it to eventArr, and it stays like that
+//   Events_Put(w, p, from, to)   the bytes [from, to) of the stream, at p. they are of one block, and all bytes are put exactly once. a whole block is
+//                         compressed right from there. a part is kept until the other threads have put the rest of the block, the last one compresses it
+//   Events_End()          all is put
 int Events_Begin(int64_t bytes)
 {
-    if (eventArr == NULL || bytes <= 0) return 0;
     Events_Free();
+    if (bytes <= 0) return 0;
     int64_t n = (bytes + EV_BLOCK - 1) >> EV_BLOCK_SHIFT;
     cblk = (uint8_t**)calloc((size_t)n, sizeof(uint8_t*));
     csize = (uint32_t*)calloc((size_t)n, sizeof(uint32_t));
-    if (!cblk || !csize)
+    partBlk = (PartBlock*)calloc((size_t)n, sizeof(PartBlock));
+    if (!cblk || !csize || !partBlk)
     {
         free(cblk);
         free(csize);
+        free(partBlk);
         cblk = NULL;
         csize = NULL;
+        partBlk = NULL;
         return 0;
     }
     nblk = n;
     totalBytes = bytes;
-    atomic_store(&claimBlk, 0);
-    atomic_store(&finalBlk, 0);
     atomic_store(&compressedBytes, 0);
     return 1;
 }
 
-void Events_Mark(int64_t doneBytes)
+static void compress_block(EvWriter* w, int64_t i, const uint8_t* p, size_t len)
 {
-    if (cblk == NULL) return;
-    int64_t full = doneBytes >> EV_BLOCK_SHIFT;
-    if (full > nblk - 1) full = nblk - 1; // the last block is for Events_End
-    int64_t cur = atomic_load(&finalBlk);
-    while (full > cur && !atomic_compare_exchange_weak(&finalBlk, &cur, full)) {}
-}
-
-void Events_Work(void)
-{
-    if (cblk == NULL) return;
-    ZSTD_CCtx* cctx = NULL;
-    uint8_t* tmp = NULL;
-    size_t bound = ZSTD_compressBound(EV_BLOCK);
-#if !defined(_WIN32) && !defined(_WIN64) && !defined(ZSTD_EVENTS_KEEP_RAW)
-    const uintptr_t pg = (uintptr_t)sysconf(_SC_PAGESIZE);
-#endif
-    for (;;)
-    {
-        int64_t b = atomic_load(&claimBlk);
-        if (b >= atomic_load(&finalBlk)) break;
-        if (!atomic_compare_exchange_weak(&claimBlk, &b, b + 1)) continue;
-        if (!cctx) { cctx = ZSTD_createCCtx(); tmp = (uint8_t*)malloc(bound); }
-        if (!compress_block(cctx, tmp, bound, b)) continue;
-#if !defined(_WIN32) && !defined(_WIN64) && !defined(ZSTD_EVENTS_KEEP_RAW)
-        // the raw pages of the block go back to the system. a page that is shared with the block next to it stays
-        uintptr_t s = ((uintptr_t)eventArr + ((uintptr_t)b << EV_BLOCK_SHIFT) + pg - 1) & ~(pg - 1);
-        uintptr_t e = ((uintptr_t)eventArr + ((uintptr_t)(b + 1) << EV_BLOCK_SHIFT)) & ~(pg - 1);
-        if (e > s)
-            madvise((void*)s, e - s, MADV_DONTNEED);
-#endif
-    }
-    ZSTD_freeCCtx(cctx);
-    free(tmp);
-}
-
-typedef struct { int64_t next; int failed; } EndWork;
-static void compress_rest(void* ctx, int part, int parts)
-{
-    (void)part; (void)parts;
-    EndWork* w = ctx;
     const size_t bound = ZSTD_compressBound(EV_BLOCK);
-    ZSTD_CCtx* cctx = ZSTD_createCCtx();
-    uint8_t* tmp = (uint8_t*)malloc(bound);
-    for (int64_t i; (i = parallel_next(&w->next, 4)) < nblk;)
-        for (const int64_t end = i + 4 < nblk ? i + 4 : nblk; i < end; i++)
-            if (cblk[i] == NULL && !compress_block(cctx, tmp, bound, i))
-                __atomic_store_n(&w->failed, 1, __ATOMIC_RELAXED);
-    ZSTD_freeCCtx(cctx);
-    free(tmp);
+    if (!w->cctx) w->cctx = ZSTD_createCCtx();
+    if (!w->packed) w->packed = (uint8_t*)malloc(bound);
+    size_t c = 0;
+    if (w->cctx && w->packed) c = ZSTD_compressCCtx((ZSTD_CCtx*)w->cctx, w->packed, bound, p, len, ZSTD_EVENTS_LEVEL);
+    uint8_t* keep = c == 0 || ZSTD_isError(c) ? NULL : (uint8_t*)malloc(c);
+    if (!keep) Console_Fatal("out of memory while compressing the events");
+    memcpy(keep, w->packed, c);
+    cblk[i] = keep;
+    csize[i] = (uint32_t)c;
+    atomic_fetch_add_explicit(&compressedBytes, (uint64_t)c, memory_order_relaxed);
 }
 
-int Events_End(void)
+void Events_Put(EvWriter* w, const uint8_t* p, int64_t from, int64_t to)
 {
-    if (cblk == NULL) return 0;
-    struct timespec t0, t1;
-    clock_gettime(CLOCK_MONOTONIC, &t0);
-    EndWork work = {0};
-    parallel_run(parallel_max(), compress_rest, &work);
-    clock_gettime(CLOCK_MONOTONIC, &t1);
-    if (work.failed)
+    static pthread_mutex_t lock = PTHREAD_MUTEX_INITIALIZER;
+    const int64_t i = from >> EV_BLOCK_SHIFT, start = i << EV_BLOCK_SHIFT;
+    const int64_t len = totalBytes - start < EV_BLOCK ? totalBytes - start : EV_BLOCK;
+    if (to - from == len)
     {
-        Console_Fatal("out of memory while compressing the events"); // blocks that are done were released from the raw stream, there is nothing to go back to
+        compress_block(w, i, p, (size_t)len);
+        return;
     }
-    uint64_t total = atomic_load(&compressedBytes);
-    Console_Note("events compressed with zstd: %lld MB -> %lld MB (%.1f%%), the last %.2f s were after the parse\n", (long long)(totalBytes >> 20), (long long)(total >> 20),
-           100.0 * (double)total / (double)totalBytes, (double)(t1.tv_sec - t0.tv_sec) + (double)(t1.tv_nsec - t0.tv_nsec) * 1e-9);
-#ifndef ZSTD_EVENTS_KEEP_RAW
-    free(eventArr);
-    eventArr = NULL;
-#endif
+    PartBlock* part = &partBlk[i];
+    pthread_mutex_lock(&lock);
+    if (!part->data) part->data = (uint8_t*)malloc((size_t)len);
+    uint8_t* data = part->data;
+    pthread_mutex_unlock(&lock);
+    if (!data) Console_Fatal("out of memory while compressing the events");
+    memcpy(data + (from - start), p, (size_t)(to - from));
+    if (atomic_fetch_add_explicit(&part->bytes, to - from, memory_order_acq_rel) + (to - from) < len) return;
+    compress_block(w, i, data, (size_t)len);
+    free(data);
+    part->data = NULL;
+}
+
+void ev_writer_free(EvWriter* w)
+{
+    ZSTD_freeCCtx((ZSTD_CCtx*)w->cctx);
+    free(w->packed);
+    free(w->buf);
+    *w = (EvWriter){0};
+}
+
+void Events_End(void)
+{
+    if (cblk == NULL) return;
+    free(partBlk);
+    partBlk = NULL;
+    const uint64_t total = atomic_load(&compressedBytes);
+    Console_Note("events compressed with zstd: %lld MB -> %lld MB (%.1f%%)\n", (long long)(totalBytes >> 20), (long long)(total >> 20), 100.0 * (double)total / (double)totalBytes);
     ev_gen++;
-    return 1;
 }
 
 // (re)fills the window for [from, to) and returns the base. a miss that goes backwards from the window reads the blocks
 // before the range, one that goes forwards the blocks after it. blocks of the old window that are wanted again stay
 const uint8_t* ev_refill(EvReader* r, int64_t from, int64_t to)
 {
-    if (cblk == NULL) return eventArr; // the compression failed and the stream is raw
+    if (cblk == NULL) return eventArr; // it is not compressed, see Events_Begin
     if (r->gen != ev_gen) // another file: nothing in the window is of use
     {
         r->n = 0;

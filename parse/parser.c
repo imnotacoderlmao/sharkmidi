@@ -870,6 +870,11 @@ typedef struct
     int64_t group, off, end;         // the next group, where it goes in eventArr, and the end of the chunk there
     uint32_t track;                  // of the group before
     int64_t counted;                 // the note ons before this are in noteAnchor
+    uint8_t* ev;                     // where the events go, by their place in the stream: eventArr, or the buffer of the writer when they are compressed
+    #ifdef ZSTD_EVENTS
+    EvWriter* writer;
+    int64_t evFrom, evEnd;           // what is in the buffer and not handed over is from here on, and the end of its block
+    #endif
 } MergeOut;
 
 static void __attribute__((noinline)) out_grow(uint8_t** data, int64_t* cap)
@@ -881,15 +886,43 @@ static void __attribute__((noinline)) out_grow(uint8_t** data, int64_t* cap)
 
 static MergeOut out_start(int64_t idx, int64_t group, int64_t off, int64_t end)
 {
-    return (MergeOut){.idx = idx - 1, .tick = -1, .group = group, .off = off, .counted = off, .end = end, .firstBlock = idx >> TIMING_BLOCK_SHIFT, .firstAnchor = (group + TG_ANCHOR - 1) / TG_ANCHOR};
+    return (MergeOut){.idx = idx - 1, .tick = -1, .group = group, .off = off, .counted = off, .end = end, .firstBlock = idx >> TIMING_BLOCK_SHIFT, .firstAnchor = (group + TG_ANCHOR - 1) / TG_ANCHOR, .ev = eventArr};
 }
 
 // adds the note ons of the groups since the last call to the ones of their tick block, while they are still in the cache
 static void __attribute__((noinline)) out_count(MergeOut* m)
 {
-    if (m->off > m->counted) noteAnchor[m->idx >> NOTE_ANCHOR_SHIFT] += (uint64_t)Notes_Count(eventArr + m->counted, eventArr + m->off);
+    if (m->off > m->counted) noteAnchor[m->idx >> NOTE_ANCHOR_SHIFT] += (uint64_t)Notes_Count(m->ev + m->counted, m->ev + m->off);
     m->counted = m->off;
 }
+
+#ifdef ZSTD_EVENTS
+static void out_open(MergeOut* m, EvWriter* w)
+{
+    m->evEnd = INT64_MAX;
+    if (eventArr) return; // they stay raw, see Events_Begin
+    if (!w->buf) w->buf = malloc(EV_ROOM);
+    need_memory(w->buf != NULL, "the merge");
+    m->writer = w;
+    m->evFrom = m->off;
+    m->evEnd = (m->off & ~(int64_t)(EV_BLOCK - 1)) + EV_BLOCK;
+    m->ev = w->buf - (m->evEnd - EV_BLOCK); // out of the buffer on purpose, only the block is used
+}
+
+// hands over what there is of the block. a group can go on in the next one, that part moves to the front
+static void __attribute__((noinline)) out_flush(MergeOut* m)
+{
+    if (eventArr) return;
+    out_count(m);
+    const int64_t to = MIN(m->off, m->evEnd);
+    if (to > m->evFrom) Events_Put(m->writer, m->ev + m->evFrom, m->evFrom, to);
+    m->evFrom = to;
+    if (to < m->evEnd) return;
+    memcpy(m->writer->buf, m->writer->buf + EV_BLOCK, (size_t)(m->off - to));
+    m->ev -= EV_BLOCK;
+    m->evEnd += EV_BLOCK;
+}
+#endif
 
 static inline __attribute__((always_inline)) void out_tick(MergeOut* m, int64_t tick)
 {
@@ -925,9 +958,12 @@ static inline __attribute__((always_inline)) void out_group(MergeOut* m, uint32_
         m->track = track;
     }
     m->group++;
-    if (size <= 16 && m->end - m->off >= 16) memcpy(eventArr + m->off, events, 16); // nearly all of them. the next group is written over what is too much
-    else memcpy(eventArr + m->off, events, size);
+    if (size <= 16 && m->end - m->off >= 16) memcpy(m->ev + m->off, events, 16); // nearly all of them. the next group is written over what is too much
+    else memcpy(m->ev + m->off, events, size);
     m->off += size;
+    #ifdef ZSTD_EVENTS
+    if (UNLIKELY(m->off >= m->evEnd)) out_flush(m);
+    #endif
 }
 
 // gives the memory of data up to upto back, from where the last call for it got to
@@ -987,6 +1023,10 @@ static void merge_sift_down(MergeNode* heap, int64_t n, int64_t i)
 static MergeOut merge_heap(const TrackScan* ts, int32_t tracks, TrackFreed* freed)
 {
     MergeOut m = out_start(0, 0, 0, (int64_t)bytecount);
+    #ifdef ZSTD_EVENTS
+    EvWriter writer = {0};
+    out_open(&m, &writer);
+    #endif
     MergeNode* heap = malloc(((size_t)tracks + 1) * sizeof(MergeNode));
     TrackPos* at = calloc((size_t)tracks + 1, sizeof(TrackPos)); // behind the group that is in the heap
     uint32_t* size = malloc(((size_t)tracks + 1) * sizeof(uint32_t));
@@ -1010,17 +1050,16 @@ static MergeOut merge_heap(const TrackScan* ts, int32_t tracks, TrackFreed* free
         {
             for (int32_t i = 0; i < tracks; i++) // what is in the heap is still needed
                 if (ts[i].ev) track_done(&ts[i], &freed[i], &(TrackPos){.p = at[i].p, .off = at[i].off - size[i]});
-            #ifdef ZSTD_EVENTS
-            out_count(&m); // the raw events are gone after this
-            Events_Mark(m.off);
-            Events_Work();
-            #endif
         }
         if (at[t].n < ts[t].groupCount) heap[0].tick = tp_next(&at[t], &size[t]);
         else heap[0] = heap[--n];
         if (n > 1) merge_sift_down(heap, n, 0);
     }
     out_count(&m);
+    #ifdef ZSTD_EVENTS
+    out_flush(&m);
+    ev_writer_free(&writer);
+    #endif
     free(heap);
     free(at);
     free(size);
@@ -1066,16 +1105,25 @@ static void mark_ticks(void* ctx, int part, int parts)
     for (int64_t t; (t = parallel_next(&w->next, 1)) < w->tracks;)
     {
         const uint8_t* p = w->ts[t].groups;
-        int64_t tick = 0;
-        for (int64_t j = 0; j < w->ts[t].groupCount; j++)
+        int64_t tick = 0, word = 0;
+        uint64_t mask = 0; // the ticks of the word. they are marked together, the other threads want the same cache line
+        for (int64_t j = 0; j <= w->ts[t].groupCount; j++)
         {
             uint64_t dt, size;
-            p = pair_get(p, &dt, &size);
-            tick += (int64_t)dt;
-            const uint64_t mask = 1ull << (tick & 63);
-            // most ticks are already marked by another track, a plain read keeps the cache line shared
-            if (!(__atomic_load_n(&bits[tick >> 6], __ATOMIC_RELAXED) & mask))
-                __atomic_fetch_or(&bits[tick >> 6], mask, __ATOMIC_RELAXED);
+            const int last = j == w->ts[t].groupCount;
+            if (!last)
+            {
+                p = pair_get(p, &dt, &size);
+                tick += (int64_t)dt;
+            }
+            if (last || tick >> 6 != word)
+            {
+                // most are already marked by another track, a plain read keeps the cache line shared
+                if (mask & ~__atomic_load_n(&bits[word], __ATOMIC_RELAXED)) __atomic_fetch_or(&bits[word], mask, __ATOMIC_RELAXED);
+                word = tick >> 6;
+                mask = 0;
+            }
+            mask |= 1ull << (tick & 63);
         }
     }
 }
@@ -1147,6 +1195,9 @@ static void merge_chunk(MergeOut* m, const TrackScan* ts, int32_t tracks, const 
         }
     }
     out_count(m);
+    #ifdef ZSTD_EVENTS
+    out_flush(m);
+    #endif
     free(first);
     free(where);
     free(found);
@@ -1198,9 +1249,15 @@ static void do_chunks(void* ctx, int part, int parts)
     ChunkWork* w = ctx;
     const int64_t chunks = w->chunks, stride = chunks + 1;
     MergeOut* out = w->out;
+    #ifdef ZSTD_EVENTS
+    EvWriter writer = {0};
+    #endif
     for (int64_t c; (c = parallel_next(&w->next, 1)) < chunks;)
     {
         MergeOut m = out[c]; // not next to the ones of the other threads
+        #ifdef ZSTD_EVENTS
+        out_open(&m, &writer);
+        #endif
         const int64_t count = (c + 1 < chunks ? out[c + 1].group : w->groups) - m.group;
         merge_chunk(&m, w->ts, (int32_t)w->tracks, w->at + c, stride, count, w->s, w->rank[c], w->rank[c + 1], w->tick[c]);
         m.time = realloc(m.time, (size_t)m.timeN + 1);
@@ -1216,17 +1273,14 @@ static void do_chunks(void* ctx, int part, int parts)
             if (upto > w->below && upto < chunks)
             {
                 for (int64_t t = 0; t < w->tracks; t++) track_done(&w->ts[t], &w->freed[t], &w->at[t * stride + upto]);
-                #ifdef ZSTD_EVENTS
-                Events_Mark(out[upto].off); // nothing below it is written anymore
-                #endif
             }
             w->below = upto;
             __atomic_store_n(&w->busy, 0, __ATOMIC_RELEASE);
         }
-        #ifdef ZSTD_EVENTS
-        Events_Work(); // every thread that finishes a chunk helps with the blocks that are final
-        #endif
     }
+    #ifdef ZSTD_EVENTS
+    ev_writer_free(&writer);
+    #endif
 }
 
 static MergeOut* merge_chunks(const TrackScan* ts, int32_t tracks, TrackFreed* freed, int64_t groups, const TickSet* s, int64_t* chunkCount)
@@ -1493,12 +1547,14 @@ int LoadMIDI(const char* filepath)
         BendEvent_arr_free(&ts->bends);
     }
 
-    eventArr = calloc(bytecount + 16, 1); // spare bytes: they keep a decoder's lookahead inside the allocation
-    need_memory(eventArr != NULL, "the event array");
-    eventArr[bytecount] = 0x80; // the end of the last run
 #ifdef ZSTD_EVENTS
-    Events_Begin((int64_t)bytecount); // compresses what is finished as the parse goes, the raw stream is never whole in memory
+    if (!Events_Begin((int64_t)bytecount)) // the merge compresses them as it goes, the raw stream is never whole in memory
 #endif
+    {
+        eventArr = calloc(bytecount + 16, 1); // spare bytes: they keep a decoder's lookahead inside the allocation
+        need_memory(eventArr != NULL, "the event array");
+        eventArr[bytecount] = 0x80; // the end of the last run
+    }
     loading_says("merging the tracks");
     keepIndex = trackcolors;
     start = get_time();
@@ -1507,9 +1563,7 @@ int LoadMIDI(const char* filepath)
     free(scans);
     mergetime = get_time() - start;
 #ifdef ZSTD_EVENTS
-    loading_says("compressing events");
-    if (!Events_End())
-        Console_Note("the events stay raw"); // Events_Begin had no memory for the block table, ev_base reads the raw stream then
+    Events_End();
 #endif
     loading_says("finalizing events and sorting metadata");
     SysExEvent sex = {.tick = INT64_MAX};
