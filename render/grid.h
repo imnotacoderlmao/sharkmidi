@@ -50,14 +50,14 @@ typedef struct
 {
     // per slot
     uint32_t* held;             // notes that sound, the height of the stack
-    uint32_t* extra;            // note offs without a note: decode_parallel, backwards.h. bent notes: the number of the newest note
+    uint32_t* extra;            // note offs without a note: sweep, backwards.h. bent notes: the number of the newest note
     uint32_t* limit;            // go_next: how high up the next note can be, NO_LIMIT when nothing is being looked at
     uint32_t blocks, cap;       // blocks it has slots for
     TimingCursor time;          // the next tick group
     TrackCursor group;          // the entry of the track index that is next
+    int64_t at;                 // when it starts inside of the tick: where
     EvReader reader;
     uint64_t notes;             // notes started
-    int64_t since;              // the notes from this tick on are in the lists, what sounds from before is in under.h
     BackPlace* back;            // backwards.h
     uint32_t column;            // the same: numbers the columns, for extra
     // per key the notes that started, oldest first. nothing is taken out when a note ends, that is only looked at when a column is
@@ -161,7 +161,8 @@ static uint32_t __attribute__((noinline)) gk_alloc(Decoder* d, uint32_t track, u
         if (*at < 0)
         {
             gkInfo[gkBlocks] = (GridBlock){track << 4 | channel, (uint8_t)(((track & 15) << 4) | channel), 0xFF, 0xFF};
-            __atomic_store_n(at, (int32_t)gkBlocks++, __ATOMIC_RELEASE);
+            __atomic_store_n(at, (int32_t)gkBlocks, __ATOMIC_RELEASE);
+            __atomic_store_n(&gkBlocks, gkBlocks + 1, __ATOMIC_RELAXED); // back_columns reads it without the lock
         }
         b = *at;
         blocks = gkBlocks;
@@ -210,7 +211,7 @@ static void decoder_free(Decoder* d)
     memset(d->count, 0, sizeof(d->count));
 }
 
-// the decoders of the other threads, see decode_parallel
+// the decoders of the other threads, see sweep
 #define GRID_THREADS 8
 static Decoder* gridHelp[GRID_THREADS];
 
@@ -236,29 +237,35 @@ static void grid_forget(void)
 
 static inline int64_t offset_after(int64_t tick) { return Timing_OffsetAt(Timing_FindTick(tick + 1)); } // where the events after tick start
 
-#include "under.h"
 // ---- the walk over the events --------------------------------------------------------------------------------------------
 static void walk_seek(Decoder* d, int64_t tick)
 {
-    d->since = tick;
+    d->at = 0;
     Timing_Seek(&d->time, Timing_FindTick(tick));
     if (trackGroups.count > 0 && d->time.idx < activetickcount) tg_seek(&d->group, &trackGroups, d->time.off);
 }
 
-// a decoder that can't go on from where it is starts with silence some bytes of events before the view. of the notes that started before that
-// it only sees the ones in under.h, without transparency those are all that can be seen and it needs none of this. at millions of ticks per second every frame is many views after
-// the one before, those look back less than a single jump (a seek), and the first view that is not a jump anymore is made again
-#ifndef JUMP_BYTES
-#define JUMP_BYTES (2 << 20)
-#define JUMP_BYTES_AGAIN (64 << 10)
+// the decoder goes over all events, so what sounds is known without anything made before. only when it can't go on from where it is it has to start
+// somewhere, and then it does not know the notes from before that. so it starts this many bytes of events before the view, for every thread
+// that helps. at millions of ticks per second every frame is many views after the one before, those look back less than a single jump (a seek), and
+// the first view that is not a jump anymore is made again
+#ifndef SWEEP_BACK
+#define SWEEP_BACK (2 << 20)
+#define SWEEP_BACK_AGAIN (1 << 20)
 #endif
 static int walkJumps; // the frames before were jumps: 1 one, 2 more
 
-// the tick of the last mark before off. a decoder has to start at one, to know all that started since
-static int64_t walk_mark(int64_t off)
+// how many threads a sweep can have. each of them has all the slots
+static int sweep_threads(void)
 {
-    off = unMark[under_mark(off)];
-    int64_t lo = 0, hi = tmBlocks; // the last block that starts at or before it
+    const int n = gkBlocks > 4096 ? 1 : MIN(parallel_max(), GRID_THREADS);
+    return n < 3 ? 1 : n; // the events are gone over twice then
+}
+
+// the last tick with events that start at or before off
+static int64_t tick_before(int64_t off)
+{
+    int64_t lo = 0, hi = tmBlocks;
     while (hi - lo > 1)
     {
         const int64_t mid = lo + (hi - lo) / 2;
@@ -266,36 +273,61 @@ static int64_t walk_mark(int64_t off)
     }
     TimingCursor c;
     Timing_Seek(&c, lo << TIMING_BLOCK_SHIFT);
-    while (c.off < off) Timing_Next(&c);
-    return c.tick;
+    int64_t tick = c.tick;
+    while (c.idx < activetickcount && c.off <= off)
+    {
+        tick = c.tick;
+        Timing_Next(&c);
+    }
+    return tick;
 }
 
-// the tick to start at to know what sounds at tick, or nearly (again)
-static int64_t walk_back(int64_t tick, int again)
+// the tick to start at to know what sounds at tick, or nearly
+static int64_t walk_back(int64_t tick, int64_t bytes)
 {
-    return MIN(tick, walk_mark(Timing_OffsetAt(Timing_FindTick(tick)) - (again ? JUMP_BYTES_AGAIN : JUMP_BYTES)));
+    const int64_t off = Timing_OffsetAt(Timing_FindTick(tick)) - bytes;
+    return off <= 0 ? 0 : MIN(tick, tick_before(off));
 }
 
 // for a view that starts after all that d has seen: the tick to start again at, -1 when it is as good to just go on. the events between
 // the two views are nearly all there are, and are not looked at then
-static int64_t walk_jump(const Decoder* d, int64_t tick)
+static int64_t walk_jump(const Decoder* d, int64_t tick, int64_t bytes, int64_t again)
 {
-    const int64_t from = walk_back(tick, walkJumps);
+    const int64_t from = walk_back(tick, walkJumps ? again : bytes);
     if (d->time.tick >= from) return -1;
     walkJumps = walkJumps ? 2 : 1;
     return from;
 }
 
-// gives fn the events up to and with tick upto, those of one track at one tick at a time. without a track index all are of track 0
+// starts again at a tick. when that is before where d is, a note that started before it and still sounds where d is sounds there too, so it stays
+static void walk_restart(Decoder* d, int64_t tick)
+{
+    const int back = d->time.tick >= tick;
+    for (uint32_t k = 0; k < 128; k++)
+    {
+        const int n = back ? go_clean(d, k) : 0;
+        int keep = 0;
+        while (keep < n && d->open[k][keep].start < tick) keep++; // oldest first
+        d->count[k] = keep;
+    }
+    if (d->held) memset(d->held, 0, (size_t)d->blocks * 128 * sizeof(uint32_t));
+    for (int k = 0; k < 128; k++)
+        for (int i = 0; i < d->count[k]; i++) d->held[d->open[k][i].slot] = d->open[k][i].place >> 8; // the last one of a slot is the highest
+    walk_seek(d, tick);
+}
+
+// gives fn the events up to and with tick upto, those of one track at one tick at a time. without a track index all are of track 0. it stops at the
+// place stop in the events, which can be inside of a tick, but not of a track
 typedef void (*EventsFn)(Decoder* d, const uint8_t* p, const uint8_t* end, uint32_t track, uint32_t tick);
-static inline __attribute__((always_inline)) void walk_to(Decoder* d, int64_t upto, EventsFn fn)
+static inline __attribute__((always_inline)) void walk_until(Decoder* d, int64_t upto, int64_t stop, EventsFn fn)
 {
     while (d->time.tick <= upto && d->time.idx < activetickcount)
     {
         const uint32_t tick = (uint32_t)d->time.tick;
-        int64_t at = d->time.off;
+        int64_t at = MAX(d->time.off, d->at);
+        if (at >= stop) return;
         Timing_Next(&d->time);
-        const int64_t end = d->time.off;
+        const int64_t end = MIN(d->time.off, stop);
         const uint8_t* base = ev_base(&d->reader, at, end);
         if (trackGroups.count == 0)
         {
@@ -310,9 +342,7 @@ static inline __attribute__((always_inline)) void walk_to(Decoder* d, int64_t up
         }
     }
 }
-
-// one of the notes of under.h as if it was in a list, see backwards.h. it can move the slots
-static GridOpen under_open(Decoder* d, const UnderNote* u, uint32_t key);
+static inline __attribute__((always_inline)) void walk_to(Decoder* d, int64_t upto, EventsFn fn) { walk_until(d, upto, INT64_MAX, fn); }
 
 // ---- the columns --------------------------------------------------------------------------------------------------------
 // a ring of gcW columns, the same as the texture has. a column shows what sounds at its tick, the last one before its middle
@@ -366,7 +396,7 @@ static inline void cell_note(GridCell* cell, GridSlots* slot, int i, GridOpen o,
 }
 
 // a cell with transparency: the notes of the key over each other, the newest on top. a note lets through what its velocity leaves
-static void cell_blend(Decoder* d, GridCell* cell, GridSlots* slot, uint32_t key, int n, const UnderNote* u)
+static void cell_blend(Decoder* d, GridCell* cell, GridSlots* slot, uint32_t key, int n)
 {
     float sum[3] = {0}, through = 1.0f, best[2] = {0};
     GridOpen note[2] = {{0, 0, 0}, {0, 0, 0}};
@@ -384,18 +414,6 @@ static void cell_blend(Decoder* d, GridCell* cell, GridSlots* slot, uint32_t key
     }
     while (++i < n) go_done(d, d->open[key][i]);
     if (ended > 16) go_clean(d, key);
-    if (u && through > 1.0f / 256.0f)
-    {
-        const GridOpen o = under_open(d, u, key);
-        if (o.start < d->since) // not in the list
-        {
-            const float part = through * (float)((o.place & 0x7F) + 1) / 128.0f;
-            const uint8_t* c = gridPalette[gkInfo[o.slot >> 7].color];
-            for (int k = 0; k < 3; k++) sum[k] += part * (float)c[k];
-            if (part > best[0]) { best[1] = best[0]; note[1] = note[0]; best[0] = part; note[0] = o; }
-            else if (part > best[1]) { best[1] = part; note[1] = o; }
-        }
-    }
     for (int k = 0; k < 3; k++) cell->color[k] = (uint8_t)(sum[k] + 0.5f);
     for (int k = 0; k < 2; k++)
         if (best[k] > 0.0f) cell_note(cell, slot, k, note[k], best[k]);
@@ -405,23 +423,19 @@ static void col_write(Decoder* d, int row, int64_t tick)
 {
     GridCell* cell = gcCell + (size_t)row * 128;
     GridSlots* slot = gcSlot + (size_t)row * 128;
-    const int64_t mark = unMark[under_mark(d->time.off)];
     for (int k = 0; k < 128; k++)
     {
         int n = d->count[k];
         while (n > 0 && !go_alive(d, d->open[k][n - 1])) n--; // the ended ones on top are of no use anymore
         d->count[k] = n;
         cell[k] = (GridCell){0};
-        if (tick >= maxTick) continue;
-        const UnderNote* u = n == 0 || (gridTransparency && d->since > 0) ? under_note(mark, (uint32_t)k, d->time.off) : NULL;
-        if (n == 0 && !u) continue;
+        if (n == 0 || tick >= maxTick) continue;
         if (gridTransparency)
         {
-            cell_blend(d, &cell[k], &slot[k], (uint32_t)k, n, u);
+            cell_blend(d, &cell[k], &slot[k], (uint32_t)k, n);
             continue;
         }
-        const GridOpen o = n > 0 ? d->open[k][n - 1] : under_open(d, u, (uint32_t)k);
-        cell_note(&cell[k], &slot[k], 0, o, 1.0f);
+        cell_note(&cell[k], &slot[k], 0, d->open[k][n - 1], 1.0f);
         memcpy(cell[k].color, gridPalette[cell[k].id[0] >> 24], 3);
     }
 }
@@ -478,149 +492,202 @@ static void decode_columns(Decoder* d, int row, int n)
     }
 }
 
-#define GRID_AT(c) ((row + (c)) % gcW)
-// ---- a big view by several threads ----------------------------------------------------------------------------------------
-// after a zoom or a seek all columns are new, and in a dense file that is millions of events. the columns are cut in parts of about as many
-// events. what sounds at the start of a part is worked out first: a quick pass finds what each part starts, and how much it ends of what
-// was there before. those are put one after the other, then all parts can be decoded at once, and it is the same as if one had done it
+#define GRID_AT(c) ((c) % gcW)
+// ---- many events by several threads ----------------------------------------------------------------------------------------
+// the events are cut in parts of about as many bytes. a quick pass finds what each part starts, and how much it ends of what was there before.
+// those are put one after the other, then it is known what sounds at the start of every part and at the end, and all parts that have columns
+// can write them at once. it is the same as if one had done it
 #ifndef GRID_PART
 #define GRID_PART (256 << 10) // bytes of events that are worth a thread
+#endif
+#ifndef GRID_SHARE
+#define GRID_SHARE (2 << 20)  // and to share them at all
 #endif
 
 static inline __attribute__((always_inline)) void early_events(Decoder* d, const uint8_t* p, const uint8_t* end, uint32_t track, uint32_t tick) { slot_events(d, p, end, track, tick, 1); }
 
-// adds a note to a list of at most GRID_OPEN / 2, for a full one the oldest goes
-static inline int go_add(GridOpen* l, int n, GridOpen o)
+// how many notes of the slots [from, to) sound where every part starts (held), and how many of those are left after it (extra). after that all of it is in
+// the held of the first part
+static void parts_slots(Decoder** part, int parts, size_t from, size_t to)
 {
-    if (n == GRID_OPEN / 2) memmove(l, l + 1, (size_t)--n * sizeof(GridOpen));
-    l[n] = o;
-    return n + 1;
-}
-
-// gives every part what sounds of a key when it starts. grid has that of the first part's end, the others what the quick pass found
-static void parts_connect(Decoder** part, int parts, uint32_t key)
-{
-    GridOpen lists[2][GRID_OPEN / 2], *now = lists[0], *next = lists[1];
-    int n = go_clean(&grid, key);
-    const int skip = MAX(0, n - GRID_OPEN / 2);
-    n -= skip;
-    memcpy(now, grid.open[key] + skip, (size_t)n * sizeof(GridOpen));
+    uint32_t* const all = part[0]->held;
     for (int i = 1; i < parts; i++)
     {
-        Decoder* d = part[i];
-        const int own = i < parts - 1 ? go_clean(d, key) : 0; // nothing comes after the last one
-        for (uint32_t slot = key; slot < gkBlocks * 128; slot += 128)
+        uint32_t *const held = part[i]->held, *const extra = part[i]->extra;
+        for (size_t s = from; s < to; s++)
         {
-            const uint32_t before = grid.held[slot], left = before - MIN(before, d->extra[slot]);
-            grid.held[slot] = left + d->held[slot];
-            d->held[slot] = before;
-            d->extra[slot] = left;
+            const uint32_t before = all[s], left = before - MIN(before, extra[s]);
+            all[s] = left + held[s];
+            held[s] = before;
+            extra[s] = left;
         }
-        int m = 0;
-        for (int k = 0; k < n; k++)
-            if (now[k].place >> 8 <= d->extra[now[k].slot]) m = go_add(next, m, now[k]);
-        for (int k = 0; k < own; k++)
-        {
-            GridOpen o = d->open[key][k];
-            o.place += d->extra[o.slot] << 8;
-            m = go_add(next, m, o);
-        }
-        memcpy(d->open[key], now, (size_t)n * sizeof(GridOpen));
-        d->count[key] = n;
-        d->full[key] = go_full(n);
-        GridOpen* t = now; now = next; next = t;
-        n = m;
     }
 }
 
-typedef struct { Decoder** part; const int* first; int row; } PartsWork; // first: the first column of every part
+typedef struct
+{
+    Decoder* part[GRID_THREADS];
+    int64_t at[GRID_THREADS + 1];   // where every part starts in the events. a tick can be in more than one
+    int col[GRID_THREADS + 1];      // its first column. it has the ones that end in it
+    int64_t upto;
+    int row, parts;
+} PartsWork;
 
-static void parts_find(void* ctx, int i, int parts) // of the last part it is not needed, there is no call for it
+// where a part can start at or after off: at the next track, or tick
+static int64_t part_start(int64_t off)
+{
+    if (trackGroups.count == 0) return Timing_OffsetAt(Timing_FindTick(tick_before(off)));
+    TrackCursor c;
+    tg_seek(&c, &trackGroups, off);
+    return c.end;
+}
+
+static void part_seek(Decoder* d, int64_t at)
+{
+    walk_seek(d, tick_before(at));
+    d->at = at;
+    if (trackGroups.count > 0) tg_seek(&d->group, &trackGroups, at);
+}
+
+// gives every part that has columns what sounds of a key when it starts, and the first one what sounds after the last. the first one has what sounds at the end of
+// its part, the others what the quick pass found. of too many the oldest go
+#define PART_OPEN (GRID_OPEN / 2)
+static void parts_connect(const PartsWork* w, uint32_t key)
+{
+    Decoder* const all = w->part[0];
+    GridOpen lists[2][PART_OPEN + GRID_OPEN], *next = lists[1];
+    int n = MIN(all->count[key], PART_OPEN);
+    const GridOpen* now = all->open[key] + all->count[key] - n;
+    for (int i = 1; i < w->parts; i++)
+    {
+        Decoder* d = w->part[i];
+        const uint32_t* left = d->extra;
+        int m = 0;
+        for (int k = 0; k < n; k++)
+        {
+            next[m] = now[k];
+            m += now[k].place >> 8 <= left[now[k].slot];
+        }
+        const GridOpen* own = d->open[key];
+        for (int k = 0; k < d->count[key]; k++)
+        {
+            next[m] = own[k];
+            next[m++].place += left[own[k].slot] << 8;
+        }
+        if (w->col[i + 1] > w->col[i])
+        {
+            memcpy(d->open[key], now, (size_t)n * sizeof(GridOpen));
+            d->count[key] = n;
+            d->full[key] = go_full(n);
+        }
+        n = MIN(m, PART_OPEN);
+        now = next + m - n;
+        next = lists[i & 1 ? 0 : 1];
+    }
+    memmove(all->open[key], now, (size_t)n * sizeof(GridOpen));
+    all->count[key] = n;
+    all->full[key] = go_full(n);
+}
+
+static void parts_find(void* ctx, int i, int parts)
 {
     (void)parts;
     const PartsWork* w = ctx;
-    const int row = w->row, *first = w->first;
     Decoder* d = w->part[i];
-    if (i == 0) { decode_columns(d, row, first[1]); return; } // what sounds is known here
-    grid_silence(d);
-    if (d->extra) memset(d->extra, 0, (size_t)d->blocks * 128 * sizeof(uint32_t));
-    walk_seek(d, gcTick[GRID_AT(first[i] - 1)] + 1);
-    walk_to(d, gcTick[GRID_AT(first[i + 1] - 1)], early_events);
+    if (i == 0) // what sounds is known here
+    {
+        decode_columns(d, w->row, w->col[1]);
+        walk_until(d, w->upto, w->at[1], grid_events);
+    }
+    else
+    {
+        grid_silence(d);
+        if (d->extra) memset(d->extra, 0, (size_t)d->blocks * 128 * sizeof(uint32_t));
+        d->notes = 0;
+        part_seek(d, w->at[i]);
+        walk_until(d, w->upto, w->at[i + 1], early_events);
+    }
+    for (uint32_t k = 0; k < 128; k++) go_clean(d, k);
+}
+
+static void parts_count(void* ctx, int i, int parts)
+{
+    PartsWork* w = ctx;
+    parts_slots(w->part, w->parts, (size_t)parallel_from(gkBlocks, i, parts) * 128, (size_t)parallel_from(gkBlocks, i + 1, parts) * 128);
 }
 
 static void parts_join(void* ctx, int i, int parts)
 {
-    const PartsWork* w = ctx;
-    for (int64_t key = parallel_from(128, i, parts); key < parallel_from(128, i + 1, parts); key++) parts_connect(w->part, parts, (uint32_t)key);
+    PartsWork* w = ctx;
+    for (int64_t key = parallel_from(128, i, parts); key < parallel_from(128, i + 1, parts); key++) parts_connect(w, (uint32_t)key);
 }
 
 static void parts_decode(void* ctx, int i, int parts)
 {
     (void)parts;
-    if (i == 0) return; // that is done
     const PartsWork* w = ctx;
-    const int row = w->row, *first = w->first;
-    Decoder* d = w->part[i];
-    d->notes = 0;
-    walk_seek(d, gcTick[GRID_AT(first[i] - 1)] + 1);
-    d->since = grid.since; // it was given what sounds
-    decode_columns(d, GRID_AT(first[i]), first[i + 1] - first[i]);
+    const int n = w->col[i + 1] - w->col[i];
+    if (i == 0 || n == 0) return; // that is done
+    part_seek(w->part[i], w->at[i]);
+    decode_columns(w->part[i], GRID_AT(w->row + w->col[i]), n);
 }
 
-static int decode_parallel(int row, int n)
+static int sweep_parallel(Decoder* d, int64_t upto, int row, int n)
 {
-    const int64_t from = grid.time.off, bytes = offset_after(gcTick[GRID_AT(n - 1)]) - from;
-    int parts = (int)MIN(MIN(parallel_max(), GRID_THREADS), bytes / GRID_PART);
-    if (parts < 3 || gkBlocks > 4096) return 0; // every thread has all the slots
-    int first[GRID_THREADS + 1] = {0};
-    first[parts] = n;
+    const int64_t from = d->time.off, bytes = offset_after(upto) - from;
+    const int most = (int)MIN(sweep_threads(), bytes / GRID_PART);
+    if (bytes < GRID_SHARE || most < 3) return 0;
+    PartsWork w = {.part = {d}, .upto = upto, .row = row};
+    int parts = 1;
+    w.at[0] = from;
+    for (int i = 1; i < most; i++)
+    {
+        const int64_t at = part_start(from + bytes / most * i);
+        if (at > w.at[parts - 1] && at < from + bytes) w.at[parts++] = at; // a track can have more than a part
+    }
+    if (parts < 3) return 0;
+    w.parts = parts;
+    w.at[parts] = from + bytes;
+    w.col[parts] = n;
     for (int i = 1; i < parts; i++)
     {
-        int lo = first[i - 1] + 1, hi = n - 1; // the first column that is at or after the cut
+        int lo = w.col[i - 1], hi = n;
         while (lo < hi)
         {
             const int mid = (lo + hi) / 2;
-            if (offset_after(gcTick[GRID_AT(mid - 1)]) - from < bytes * i / parts) lo = mid + 1; else hi = mid;
+            if (offset_after(gcTick[GRID_AT(row + mid)]) <= w.at[i]) lo = mid + 1; else hi = mid;
         }
-        if (lo >= n) return 0;
-        first[i] = lo;
-    }
-    if (trackAmount > gkTracks) gk_tracks((uint32_t)trackAmount - 1); // not while the threads run
-    Decoder* part[GRID_THREADS] = {&grid};
-    for (int i = 1; i < parts; i++)
-    {
+        w.col[i] = lo;
         if (!gridHelp[i]) gridHelp[i] = (Decoder*)calloc(1, sizeof(Decoder));
         if (!gridHelp[i]) grid_oom();
-        part[i] = gridHelp[i];
+        w.part[i] = gridHelp[i];
     }
-
-    PartsWork work = {part, first, row};
-    parallel_run(parts - 1, parts_find, &work);
-    for (int i = 0; i < parts; i++) gk_room(part[i], gkBlocks);
-    parallel_run(parts, parts_join, &work);
-    parallel_run(parts, parts_decode, &work);
+    if (trackAmount > gkTracks) gk_tracks((uint32_t)trackAmount - 1); // not while the threads run
+    parallel_run(parts, parts_find, &w);
+    const TimingCursor time = w.part[parts - 1]->time;
+    const TrackCursor group = w.part[parts - 1]->group;
+    for (int i = 0; i < parts; i++) gk_room(w.part[i], gkBlocks);
+    parallel_run(parts, parts_count, &w);
+    parallel_run(parts, parts_join, &w);
     for (int i = 1; i < parts; i++)
     {
-        for (int c = first[i]; c < first[i + 1]; c++) gcNotes[GRID_AT(c)] += grid.notes;
-        grid.notes += part[i]->notes;
+        const uint64_t notes = w.part[i]->notes;
+        w.part[i]->notes = d->notes;
+        d->notes += notes;
     }
-    // it goes on from where the last one is
-    Decoder* d = part[parts - 1];
-    const struct { uint32_t *held, *extra, *limit, blocks, cap; } old = {grid.held, grid.extra, grid.limit, grid.blocks, grid.cap};
-    grid.held = d->held; grid.extra = d->extra; grid.limit = d->limit; grid.blocks = d->blocks; grid.cap = d->cap; // the sizes too: it may have found new blocks
-    d->held = old.held; d->extra = old.extra; d->limit = old.limit; d->blocks = old.blocks; d->cap = old.cap;
-    memcpy(grid.full, d->full, sizeof(grid.full));
-    memcpy(grid.count, d->count, sizeof(grid.count));
-    for (int k = 0; k < 128; k++) memcpy(grid.open[k], d->open[k], (size_t)grid.count[k] * sizeof(GridOpen));
-    grid.time = d->time;
-    grid.group = d->group;
+    if (w.col[1] < n) parallel_run(parts, parts_decode, &w);
+    d->at = 0;
+    d->time = time;
+    d->group = group;
     return 1;
 }
 
-static void grid_decode(int row, int n)
+// d goes on with all events up to tick upto, and writes the n columns from row on on the way (gcTick says which they are, none is after upto)
+static void sweep(Decoder* d, int64_t upto, int row, int n)
 {
-    if (n >= 64 && decode_parallel(row, n)) return;
-    decode_columns(&grid, row, n);
+    if (sweep_parallel(d, upto, row, n)) return;
+    decode_columns(d, row, n);
+    walk_to(d, upto, grid_events);
 }
 
 #include "backwards.h"

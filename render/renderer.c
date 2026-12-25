@@ -33,13 +33,11 @@ static int gridValid;        // the grid has the columns of the frame before
 static int notesValid;       // the bent notes are the ones of the frame before. at most one of the two is
 static int cursorValid;      // the decoder at the cursor is where it was in the frame before
 
-// with more bytes of events in a frame than this the columns are made backwards, see backwards.h. some millions of notes per second are fewer.
-// it stays like that for some frames after the last one, because to start the decoder again takes a while
+// a frame with more bytes of new events than this (for every thread that helps) is made backwards first, see backwards.h. up to that it is as fast to go over
+// all events
 #ifndef FRAME_BYTES
-#define FRAME_BYTES (1 << 20)
-#define VIEW_BYTES (64 << 20) // the same for a view that is all new
+#define FRAME_BYTES (8 << 20)
 #endif
-#define BACK_FRAMES 30
 
 // ---- pitch ----------------------------------------------------------------------------------------------------
 // a channel's pitch at the cursor, in semitones: its bend (times the bend range), the fine and coarse tuning. the events come
@@ -295,7 +293,7 @@ static void notes_update(int viewStart, int viewEnd, int64_t from)
 {
     static int lastViewStart, lastViewEnd;
     int64_t jump = -1;
-    if (notesValid && viewStart > lastViewEnd) jump = walk_jump(&grid, viewStart);
+    if (notesValid && viewStart > lastViewEnd) jump = walk_jump(&grid, viewStart, SWEEP_BACK, 64 << 10);
     if (jump < 0)
     {
         if (walkJumps == 2) notesValid = 0;
@@ -309,7 +307,7 @@ static void notes_update(int viewStart, int viewEnd, int64_t from)
         noteN = 0;
         noteCompactAt = 1 << 16;
         if (jump < 0) portaNext = 0;
-        walk_seek(&grid, jump < 0 ? MIN(from, walk_back(viewStart, 0)) : jump);
+        walk_seek(&grid, jump < 0 ? MIN(from, walk_back(viewStart, SWEEP_BACK)) : jump);
         notesValid = 1;
     }
     walk_to(&grid, viewEnd, note_events);
@@ -426,7 +424,8 @@ static int gridTexW, gridWT, gridStationary, gridViewStart;
 static int64_t gridBase;     // the pixel (from tick 0) that is in row 0 of the ring, the next one is in row 1 and so on, modulo the width
 static int64_t gridEnd;      // the pixel after the last one the grid has
 static Stretch gridStretch;
-static int gridBack;         // the frames that are still made backwards, the decoder is not where the grid is then
+static int gridBack;         // columns were made backwards, and the decoder is not at the last one yet
+static int64_t gridFilled;   // then the columns up to this tick are from the decoder. -1: it has not started
 
 static void grid_texture(GLuint tex, GLint format, int w, int h, GLenum layout)
 {
@@ -475,12 +474,10 @@ static int64_t column_tick(int c, int viewStart, int64_t originPx)
 // row i of the view the grid has now
 static inline int grid_row(int64_t i) { return (int)((gridEnd - gcW - gridBase + i) % gcW); }
 
-// the decoder has to start again for a view that starts at tick t: with silence at the last mark of under.h, what sounds there is in that. with
-// transparency not all of it is, so then it starts some time before that, and not after from
-static void grid_restart(int64_t t, int64_t from)
+// the decoder has to start again for a view that starts at tick t, some time before that. from: before that too, within reason
+static void grid_restart(int64_t t, int64_t from, int64_t bytes)
 {
-    grid_silence(&grid);
-    walk_seek(&grid, EnableTransparency ? MIN(from, walk_back(t, 0)) : walk_mark(offset_after(t)));
+    walk_restart(&grid, MIN(walk_back(t, bytes), MAX(from, walk_back(t, 2 * bytes))));
     grid.notes = back_notes(grid.time.off);
 }
 
@@ -494,6 +491,47 @@ static int64_t grid_oldest(int64_t oldest)
         if (id) oldest = MIN(oldest, cell_start(id, gcTick[row]));
     }
     return oldest;
+}
+
+// the first column of the view that is not before tick
+static int grid_column(int64_t tick)
+{
+    int lo = 0, hi = gcW;
+    while (lo < hi)
+    {
+        const int mid = lo + (hi - lo) / 2;
+        if (gcTick[grid_row(mid)] < tick) lo = mid + 1; else hi = mid;
+    }
+    return lo;
+}
+
+// n columns from column c on go to the texture
+static void grid_upload(int c, int n)
+{
+    if (n <= 0) return;
+    const int start = grid_row(c), before = MIN(n, gcW - start); // the end of the ring
+    glBindTexture(GL_TEXTURE_2D, gridTex);
+    glTexSubImage2D(GL_TEXTURE_2D, 0, 0, start, 128, before, GL_RGBA_INTEGER, GL_UNSIGNED_INT, gcCell + (size_t)start * 128);
+    if (n > before)
+        glTexSubImage2D(GL_TEXTURE_2D, 0, 0, 0, 128, n - before, GL_RGBA_INTEGER, GL_UNSIGNED_INT, gcCell);
+    glBindTexture(GL_TEXTURE_2D, 0);
+}
+
+// the columns that were made backwards again, now with all events, some of them every frame
+static void grid_fill(int64_t from, int64_t bytes)
+{
+    const int64_t first = gcTick[grid_row(0)], last = gcTick[grid_row(gcW - 1)];
+    if (gridFilled < 0 || offset_after(first) - grid.time.off > 2 * bytes) // or the view has left it behind
+    {
+        grid_restart(first, from, bytes);
+        gridFilled = first - 1;
+    }
+    const int64_t upto = MIN(last, MAX(tick_before(grid.time.off + bytes), grid.time.tick));
+    const int c = grid_column(gridFilled + 1), n = grid_column(upto + 1) - c;
+    sweep(&grid, upto, grid_row(c), n);
+    grid_upload(c, n);
+    gridFilled = upto;
+    gridBack = upto < last;
 }
 
 // brings the grid to the view and uploads the columns that are new. from: where to start when nothing of the view is known
@@ -510,11 +548,12 @@ static void grid_update(int viewStart, int64_t originPx, int64_t from)
         else if (originPx >= gridEnd - W)
             first = (int)MAX(gridEnd - originPx, 0);
     }
+    const int64_t bytes = (int64_t)SWEEP_BACK * sweep_threads();
     int64_t jump = -1;
     if (first == 0 && gridValid)
     {
         const int64_t t = column_tick(0, viewStart, originPx);
-        if (gcTick[grid_row(gcW - 1)] < t) jump = walk_jump(&grid, t);
+        if (gcTick[grid_row(gcW - 1)] < t) jump = walk_jump(&grid, t, bytes, SWEEP_BACK_AGAIN);
         if (jump >= 0)
         {
             from = jump;
@@ -526,16 +565,27 @@ static void grid_update(int viewStart, int64_t originPx, int64_t from)
         if (walkJumps == 2) first = gridValid = cursorValid = 0;
         walkJumps = 0;
     }
-    if (first == W) return;
-    const int64_t t0 = column_tick(first, viewStart, originPx);
-    // the decoder is at the last column of the grid, it can go on when the first new one is not before that
-    const int64_t work = offset_after(column_tick(W - 1, viewStart, originPx)) - offset_after(first > 0 ? gcTick[grid_row(gcW - 1)] : t0);
-    const int behind = gridBack > 0;
-    if (first == 0) gridBack = 0;
-    if (work > (first > 0 ? FRAME_BYTES : VIEW_BYTES)) gridBack = BACK_FRAMES;
-    else if (gridBack > 0) gridBack--;
-    if (gridBack == 0 && (!gridValid || behind || gcTick[grid_row(gcW - 1)] > t0))
-        grid_restart(t0, from);
+    if (first == W)
+    {
+        if (gridBack) grid_fill(from, bytes);
+        return;
+    }
+    const int64_t t0 = column_tick(first, viewStart, originPx), end = gridValid ? gcTick[grid_row(gcW - 1)] : -1; // end: the last column of the grid
+    // the decoder is there, it can go on when the first new one is not before that
+    const int64_t work = offset_after(column_tick(W - 1, viewStart, originPx)) - offset_after(first > 0 ? end : t0);
+    const int behind = gridBack, much = work > (int64_t)FRAME_BYTES * sweep_threads();
+    if (first == 0)
+    {
+        gridBack = much;
+        gridFilled = -1;
+        if (!much && (!gridValid || behind || end > t0))
+            grid_restart(t0, from, walkJumps == 2 ? SWEEP_BACK_AGAIN : bytes);
+    }
+    else if (much && !behind)
+    {
+        gridBack = 1;
+        gridFilled = end;
+    }
     cols_resize(W);
     if (gridTexW != W) grid_texture(gridTex, GL_RGBA32UI, 128, W, GL_RGBA_INTEGER);
     gridTexW = W;
@@ -545,14 +595,10 @@ static void grid_update(int viewStart, int64_t originPx, int64_t from)
     const int start = grid_row(first);
     for (int c = first, row = start; c < W; c++, row = row + 1 == W ? 0 : row + 1)
         gcTick[row] = column_tick(c, viewStart, originPx);
-    if (gridBack > 0) grid_backwards(start, W - first, first > 0, first == 0 || !behind);
-    else grid_decode(start, W - first);
-    glBindTexture(GL_TEXTURE_2D, gridTex);
-    const int n = MIN(W - first, W - start);
-    glTexSubImage2D(GL_TEXTURE_2D, 0, 0, start, 128, n, GL_RGBA_INTEGER, GL_UNSIGNED_INT, gcCell + (size_t)start * 128);
-    if (n < W - first)
-        glTexSubImage2D(GL_TEXTURE_2D, 0, 0, 0, 128, W - first - n, GL_RGBA_INTEGER, GL_UNSIGNED_INT, gcCell);
-    glBindTexture(GL_TEXTURE_2D, 0);
+    if (gridBack) grid_backwards(start, W - first, first > 0, first == 0 || !behind);
+    else sweep(&grid, gcTick[grid_row(W - 1)], start, W - first);
+    grid_upload(first, W - first);
+    if (gridBack && first > 0) grid_fill(from, bytes);
     gridWT = WindowTicks;
     gridStationary = stationarynotes;
     gridViewStart = viewStart;
@@ -580,33 +626,14 @@ static void lit_send(uint32_t n)
 static void lit_upload(void)
 {
     uint32_t n = 0;
-    const int64_t off = atCursor.time.off, mark = unMark[under_mark(off)];
     for (uint32_t k = 0; k < 128; k++)
     {
         lit[k] = n;
         const int count = go_clean(&atCursor, k);
-        const UnderNote* u = under_note(mark, k, off);
-        if (u && count < LIT_KEY)
-        {
-            const GridOpen o = under_open(&atCursor, u, k);
-            if (o.start < atCursor.since) lit[LIT_W + n++] = cell_id(o); // the decoder has not seen it
-        }
         for (int i = MAX(0, count - LIT_KEY); i < count; i++)
             lit[LIT_W + n++] = cell_id(atCursor.open[k][i]);
     }
     lit_send(n);
-}
-
-// the first column of the view that is not before tick
-static int grid_column(int64_t tick)
-{
-    int lo = 0, hi = gcW;
-    while (lo < hi)
-    {
-        const int mid = lo + (hi - lo) / 2;
-        if (gcTick[grid_row(mid)] < tick) lo = mid + 1; else hi = mid;
-    }
-    return lo;
 }
 
 // the notes that are seen at the cursor, without the ones under them
@@ -629,10 +656,7 @@ static void lit_column(int32_t tick)
 
 static void grid_light(int32_t tick)
 {
-    static int back; // as gridBack
-    if (back > 0) back--;
-    if (cursorValid && tick >= cursorTick && tick - cursorTick <= WindowTicks && offset_after(tick) - offset_after(cursorTick) > FRAME_BYTES) back = BACK_FRAMES;
-    if (back > 0)
+    if (cursorValid && tick >= cursorTick && tick - cursorTick <= WindowTicks && offset_after(tick) - offset_after(cursorTick) > (int64_t)FRAME_BYTES * sweep_threads())
     {
         lit_column(tick);
         cursorValid = 2;
@@ -642,16 +666,15 @@ static void grid_light(int32_t tick)
     if (cursorValid == 2) cursorValid = 0;
     if (!cursorValid || tick < cursorTick || tick - cursorTick > WindowTicks)
     {
-        const int64_t from = walk_back(tick, walkJumps == 2);
+        const int64_t from = walk_back(tick, walkJumps == 2 ? SWEEP_BACK_AGAIN : (int64_t)SWEEP_BACK * sweep_threads());
         if (!cursorValid || tick < cursorTick || from > atCursor.time.tick)
         {
-            grid_silence(&atCursor);
-            walk_seek(&atCursor, from);
+            walk_restart(&atCursor, from);
             cursorValid = 0;
         }
     }
     const int64_t before = atCursor.time.idx;
-    walk_to(&atCursor, tick, grid_events);
+    sweep(&atCursor, tick, 0, 0);
     if (!cursorValid || atCursor.time.idx != before) lit_upload();
     cursorValid = 1;
     cursorTick = tick;
@@ -736,7 +759,6 @@ static void forget_file(void)
     isInitialized = 0;
     gridValid = notesValid = cursorValid = 0;
     grid_forget();
-    under_free();
     decoder_free(&atCursor);
     pitch_free();
     pthread_mutex_unlock(&drawing);
@@ -745,7 +767,6 @@ static void forget_file(void)
 void Renderer_InitForMIDI(void)
 {
     forget_file();
-    under_make();
     pitch_init();
     pthread_mutex_lock(&drawing);
     paletteUploadPending = 1;
