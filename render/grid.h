@@ -11,8 +11,8 @@
 #include "../parse/parser.h"
 // the picture of notes that are all in their own rows (no pitch bend) is 128 lanes, and a lane shows one colour in every column of
 // pixels. so the picture is a grid of columns x 128 cells, and this is the decoder that makes it straight from the events, a
-// column at a time. it keeps no notes: a note that does not sound in the middle of any column leaves no trace, which in a dense
-// file is nearly all of them. (the GPU side is in renderer.c, grid_render)
+// column at a time. it keeps no notes: of the ones that start in a column only the newest of the key is seen, and in a dense file that is
+// nearly none of them. (the GPU side is in renderer.c, grid_render)
 #define GRID_TICKS 0xFFFFFF
 
 static void grid_oom(void)
@@ -64,6 +64,7 @@ typedef struct
     // written, or when the list is full. it may get longer (full) when there are really that many
     int32_t count[128], full[128];
     GridOpen open[128][GRID_OPEN];
+    GridOpen newest[128];       // sweep: the last one of each list, when it may have ended. place 0: none
 } Decoder;
 static Decoder grid;
 
@@ -345,7 +346,8 @@ static inline __attribute__((always_inline)) void walk_until(Decoder* d, int64_t
 static inline __attribute__((always_inline)) void walk_to(Decoder* d, int64_t upto, EventsFn fn) { walk_until(d, upto, INT64_MAX, fn); }
 
 // ---- the columns --------------------------------------------------------------------------------------------------------
-// a ring of gcW columns, the same as the texture has. a column shows what sounds at its tick, the last one before its middle
+// a ring of gcW columns, the same as the texture has. a column has the ticks after the one of the column before up to its own, the last one before its middle. it
+// shows the newest note that started in it, also when that has ended already, so that short notes are seen too. else what sounds at its tick
 typedef struct
 {
     // the two notes that are seen most, without transparency it is only the one on top. they can be lit, and are found again after a
@@ -353,7 +355,8 @@ typedef struct
     uint32_t id[2];
     uint8_t color[4];   // what the lane looks like (the last byte is spare)
     uint8_t part[2];    // how much of the colour is of each of the two, 255 is all
-    uint8_t spare[2];
+    uint8_t ended;      // the note on top has ended, the next column does not have it
+    uint8_t spare;
 } GridCell;
 typedef struct { uint32_t of[2], place[2]; } GridSlots;
 static int gcW;
@@ -395,8 +398,8 @@ static inline void cell_note(GridCell* cell, GridSlots* slot, int i, GridOpen o,
     slot->place[i] = o.place;
 }
 
-// a cell with transparency: the notes of the key over each other, the newest on top. a note lets through what its velocity leaves
-static void cell_blend(Decoder* d, GridCell* cell, GridSlots* slot, uint32_t key, int n)
+// a cell with transparency: the notes of the key over each other, the newest on top. a note lets through what its velocity leaves. ends: the newest one has ended, but is seen
+static void cell_blend(Decoder* d, GridCell* cell, GridSlots* slot, uint32_t key, int n, int ends)
 {
     float sum[3] = {0}, through = 1.0f, best[2] = {0};
     GridOpen note[2] = {{0, 0, 0}, {0, 0, 0}};
@@ -404,7 +407,7 @@ static void cell_blend(Decoder* d, GridCell* cell, GridSlots* slot, uint32_t key
     for (; i >= 0 && through > 1.0f / 256.0f; i--)
     {
         const GridOpen o = d->open[key][i];
-        if (!go_next(d, o)) { ended++; continue; }
+        if (!(ends && i == n - 1) && !go_next(d, o)) { ended++; continue; }
         const float part = through * (float)((o.place & 0x7F) + 1) / 128.0f;
         const uint8_t* c = gridPalette[gkInfo[o.slot >> 7].color];
         for (int k = 0; k < 3; k++) sum[k] += part * (float)c[k];
@@ -419,25 +422,32 @@ static void cell_blend(Decoder* d, GridCell* cell, GridSlots* slot, uint32_t key
         if (best[k] > 0.0f) cell_note(cell, slot, k, note[k], best[k]);
 }
 
-static void col_write(Decoder* d, int row, int64_t tick)
+// before: the tick of the column before. returns if there is a note that has ended already
+static int col_write(Decoder* d, int row, int64_t before)
 {
     GridCell* cell = gcCell + (size_t)row * 128;
     GridSlots* slot = gcSlot + (size_t)row * 128;
+    int ended = 0;
     for (int k = 0; k < 128; k++)
     {
         int n = d->count[k];
-        while (n > 0 && !go_alive(d, d->open[k][n - 1])) n--; // the ended ones on top are of no use anymore
-        d->count[k] = n;
         cell[k] = (GridCell){0};
-        if (n == 0 || tick >= maxTick) continue;
+        const int ends = n > 0 && !go_alive(d, d->open[k][n - 1]) && (int64_t)d->open[k][n - 1].start > before;
+        if (!ends)
+            while (n > 0 && !go_alive(d, d->open[k][n - 1])) n--; // the ended ones on top are of no use anymore
+        d->count[k] = n;
+        if (n == 0 || before >= maxTick) continue;
         if (gridTransparency)
+            cell_blend(d, &cell[k], &slot[k], (uint32_t)k, n, ends);
+        else
         {
-            cell_blend(d, &cell[k], &slot[k], (uint32_t)k, n);
-            continue;
+            cell_note(&cell[k], &slot[k], 0, d->open[k][n - 1], 1.0f);
+            memcpy(cell[k].color, gridPalette[cell[k].id[0] >> 24], 3);
         }
-        cell_note(&cell[k], &slot[k], 0, d->open[k][n - 1], 1.0f);
-        memcpy(cell[k].color, gridPalette[cell[k].id[0] >> 24], 3);
+        cell[k].ended = (uint8_t)ends;
+        ended |= ends;
     }
+    return ended;
 }
 
 // the events of one track at one tick. early: what sounded before is not known, the note offs that are for that are counted
@@ -473,21 +483,23 @@ static inline __attribute__((always_inline)) void slot_events(Decoder* d, const 
 }
 static inline __attribute__((always_inline)) void grid_events(Decoder* d, const uint8_t* p, const uint8_t* end, uint32_t track, uint32_t tick) { slot_events(d, p, end, track, tick, 0); }
 
-// goes on with the events up to the tick of the last of the n columns from row on (gcTick says which they are) and writes them
-static void decode_columns(Decoder* d, int row, int n)
+// goes on with the events up to the tick of the last of the n columns from row on (gcTick says which they are) and writes them. before: the tick of the column
+// before those
+static void decode_columns(Decoder* d, int row, int n, int64_t before)
 {
-    int last = -1; // the column before, when this call wrote it
-    for (; n > 0; n--, last = row, row = row + 1 == gcW ? 0 : row + 1)
+    int last = -1; // the column before, when this call wrote it and all of it still sounds
+    for (; n > 0; n--, before = gcTick[row], row = row + 1 == gcW ? 0 : row + 1)
     {
-        const int64_t before = d->time.idx;
+        const int64_t idx = d->time.idx;
         walk_to(d, gcTick[row], grid_events);
-        if (last >= 0 && d->time.idx == before && gcTick[row] < maxTick) // nothing happened since
+        if (last >= 0 && d->time.idx == idx && gcTick[row] < maxTick) // nothing happened since
         {
             memcpy(gcCell + (size_t)row * 128, gcCell + (size_t)last * 128, 128 * sizeof(GridCell));
             memcpy(gcSlot + (size_t)row * 128, gcSlot + (size_t)last * 128, 128 * sizeof(GridSlots));
+            last = row;
         }
         else
-            col_write(d, row, gcTick[row]);
+            last = col_write(d, row, before) ? -1 : row;
         gcNotes[row] = d->notes;
     }
 }
@@ -529,7 +541,7 @@ typedef struct
     Decoder* part[GRID_THREADS];
     int64_t at[GRID_THREADS + 1];   // where every part starts in the events. a tick can be in more than one
     int col[GRID_THREADS + 1];      // its first column. it has the ones that end in it
-    int64_t upto;
+    int64_t upto, before;           // before: the tick of the column before the first
     int row, parts;
 } PartsWork;
 
@@ -549,15 +561,23 @@ static void part_seek(Decoder* d, int64_t at)
     if (trackGroups.count > 0) tg_seek(&d->group, &trackGroups, at);
 }
 
+#define PART_OPEN (GRID_OPEN / 2)
+static int parts_newest(GridOpen* l, int n, GridOpen o) // o was the last one of the list, it is not in there anymore when it has ended
+{
+    if (o.place == 0 || (n > 0 && !memcmp(&l[n - 1], &o, sizeof(o)))) return n;
+    l[n] = o;
+    return n + 1;
+}
+
 // gives every part that has columns what sounds of a key when it starts, and the first one what sounds after the last. the first one has what sounds at the end of
 // its part, the others what the quick pass found. of too many the oldest go
-#define PART_OPEN (GRID_OPEN / 2)
 static void parts_connect(const PartsWork* w, uint32_t key)
 {
     Decoder* const all = w->part[0];
     GridOpen lists[2][PART_OPEN + GRID_OPEN], *next = lists[1];
     int n = MIN(all->count[key], PART_OPEN);
     const GridOpen* now = all->open[key] + all->count[key] - n;
+    GridOpen newest = all->newest[key]; // a column can start in one part and end in the next one
     for (int i = 1; i < w->parts; i++)
     {
         Decoder* d = w->part[i];
@@ -577,15 +597,20 @@ static void parts_connect(const PartsWork* w, uint32_t key)
         if (w->col[i + 1] > w->col[i])
         {
             memcpy(d->open[key], now, (size_t)n * sizeof(GridOpen));
-            d->count[key] = n;
+            d->count[key] = parts_newest(d->open[key], n, newest);
             d->full[key] = go_full(n);
+        }
+        if (d->newest[key].place)
+        {
+            newest = d->newest[key];
+            newest.place += left[newest.slot] << 8;
         }
         n = MIN(m, PART_OPEN);
         now = next + m - n;
         next = lists[i & 1 ? 0 : 1];
     }
     memmove(all->open[key], now, (size_t)n * sizeof(GridOpen));
-    all->count[key] = n;
+    all->count[key] = parts_newest(all->open[key], n, newest);
     all->full[key] = go_full(n);
 }
 
@@ -596,7 +621,7 @@ static void parts_find(void* ctx, int i, int parts)
     Decoder* d = w->part[i];
     if (i == 0) // what sounds is known here
     {
-        decode_columns(d, w->row, w->col[1]);
+        decode_columns(d, w->row, w->col[1], w->before);
         walk_until(d, w->upto, w->at[1], grid_events);
     }
     else
@@ -607,7 +632,11 @@ static void parts_find(void* ctx, int i, int parts)
         part_seek(d, w->at[i]);
         walk_until(d, w->upto, w->at[i + 1], early_events);
     }
-    for (uint32_t k = 0; k < 128; k++) go_clean(d, k);
+    for (uint32_t k = 0; k < 128; k++)
+    {
+        d->newest[k] = d->count[k] > 0 ? d->open[k][d->count[k] - 1] : (GridOpen){0};
+        go_clean(d, k);
+    }
 }
 
 static void parts_count(void* ctx, int i, int parts)
@@ -629,15 +658,15 @@ static void parts_decode(void* ctx, int i, int parts)
     const int n = w->col[i + 1] - w->col[i];
     if (i == 0 || n == 0) return; // that is done
     part_seek(w->part[i], w->at[i]);
-    decode_columns(w->part[i], GRID_AT(w->row + w->col[i]), n);
+    decode_columns(w->part[i], GRID_AT(w->row + w->col[i]), n, w->col[i] ? gcTick[GRID_AT(w->row + w->col[i] - 1)] : w->before);
 }
 
-static int sweep_parallel(Decoder* d, int64_t upto, int row, int n)
+static int sweep_parallel(Decoder* d, int64_t upto, int row, int n, int64_t before)
 {
     const int64_t from = d->time.off, bytes = offset_after(upto) - from;
     const int most = (int)MIN(sweep_threads(), bytes / GRID_PART);
     if (bytes < GRID_SHARE || most < 3) return 0;
-    PartsWork w = {.part = {d}, .upto = upto, .row = row};
+    PartsWork w = {.part = {d}, .upto = upto, .before = before, .row = row};
     int parts = 1;
     w.at[0] = from;
     for (int i = 1; i < most; i++)
@@ -682,11 +711,12 @@ static int sweep_parallel(Decoder* d, int64_t upto, int row, int n)
     return 1;
 }
 
-// d goes on with all events up to tick upto, and writes the n columns from row on on the way (gcTick says which they are, none is after upto)
-static void sweep(Decoder* d, int64_t upto, int row, int n)
+// d goes on with all events up to tick upto, and writes the n columns from row on on the way (gcTick says which they are, none is after upto). before: the tick of the
+// column before those
+static void sweep(Decoder* d, int64_t upto, int row, int n, int64_t before)
 {
-    if (sweep_parallel(d, upto, row, n)) return;
-    decode_columns(d, row, n);
+    if (sweep_parallel(d, upto, row, n, before)) return;
+    decode_columns(d, row, n, before);
     walk_to(d, upto, grid_events);
 }
 

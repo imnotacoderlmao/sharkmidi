@@ -9,7 +9,7 @@
 
 #define FRAME_BLOCK \
 "layout(std140, binding = 0) uniform FrameData {\n" \
-"    vec3 uMetrics;\n" \
+"    vec4 uMetrics;\n" \
 "    int uGlowEnabled;\n" \
 "    int uViewStart;\n" \
 "    int uViewEnd;\n" \
@@ -40,12 +40,13 @@ FRAME_BLOCK
 "    for (int k = 1; k < uStretch.x; k++) if (t >= uPieceT[k].x) g = k;\n"
 "    return uPieceF[g].x + float(t - uPieceT[g].x) * uPieceF[g].y;\n"
 "}\n"
+"float placeX(int t) { return (uStretch.x > 0) ? stretchX(t) : (float(t - uViewStart) - uViewFrac) * uMetrics.x - 1.0; }\n"
 "void main() {\n"
 "    int endTick = aEndTick > 0 ? aEndTick : uViewEnd;\n"
 "    bool isEnd = (uint(gl_VertexID) & 1u) != 0u;\n"
 "    bool isTop = ((uint(gl_VertexID) >> 1) & 1u) != 0u;\n"
-"    int t = isEnd ? endTick : aStartTick;\n"
-"    float x = (uStretch.x > 0) ? stretchX(t) : (float(t - uViewStart) - uViewFrac) * uMetrics.x - 1.0;\n"
+"    float x = placeX(aStartTick);\n"
+"    if (isEnd) x = max(placeX(endTick), x + uMetrics.w);\n" // at least a pixel, so that short notes are seen too. as in the grid
 "    uint chan = (aPackedData >> 16) & 0xFFu;\n"
 "    float shift = uPitch[chan >> 2][chan & 3u];\n" // semitones the channel is bent at the cursor, the whole note moves with it
 // portamento: delta (the top byte, signed) is how many keys the note starts from where it lands. only the note the cursor is in
@@ -94,19 +95,12 @@ static const char* GridFragSrc =
 "uniform int uTick;\n"                  // of the cursor
 "uniform int uCursor;\n"                // the first column at or right of the cursor
 "int since(uint id) { return (uTick + 0x1000000 - int(id & 0xFFFFFFu)) % 0xFFFFFF; }\n" // ticks from its start to the cursor
-"uint litId(int i) { return texelFetch(uLit, ivec2(i & 1023, 1 + (i >> 10)), 0).x; }\n"
 "bool isLit(uint id, int lane, int column) {\n"
-"    int age = since(id);\n"
-"    if (column >= uCursor) return age < 0x7FFFFF;\n"
-"    int lo = int(texelFetch(uLit, ivec2(lane, 0), 0).x), end = int(texelFetch(uLit, ivec2(lane + 1, 0), 0).x), hi = end;\n"
-"    while (lo < hi) {\n"
-"        int mid = (lo + hi) >> 1;\n"
-"        if (since(litId(mid)) > age) lo = mid + 1; else hi = mid;\n"
-"    }\n"
-"    for (; lo < end; lo++) {\n"         // the ones that started at the same tick
-"        uint other = litId(lo);\n"
+"    if (column >= uCursor) return since(id) < 0x7FFFFF;\n"
+"    for (int i = 0; i < 16; i++) {\n"
+"        uint other = texelFetch(uLit, ivec2(lane, i), 0).x;\n"
 "        if (other == id) return true;\n"
-"        if (since(other) != age) return false;\n"
+"        if (other == 0u) return false;\n"
 "    }\n"
 "    return false;\n"
 "}\n"

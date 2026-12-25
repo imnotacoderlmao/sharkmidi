@@ -210,7 +210,8 @@ static void model_events(Decoder* d, const uint8_t* p, const uint8_t* end, uint3
 
 static int64_t* viewTick;       // per column of the view
 static int64_t* viewRight;      // the events before this are what it shows
-static int32_t* top;            // per cell the note on top, -1: none
+static int64_t viewBefore;      // the tick of the column before the first one
+static int32_t* top;            // per cell the note on top, -1: none. the last one that started in the column, else what sounds at its end
 static int32_t* before;         // per cell the events of the key before viewRight
 typedef struct { float color[3]; int32_t deepest; } Blend; // deepest: the last note that is needed for it
 static Blend* blend;
@@ -235,8 +236,12 @@ static void model_make(const Case* c, int columns)
     before = need(realloc(before, (size_t)columns * 128 * sizeof(int32_t)));
     blend = need(realloc(blend, (size_t)columns * 128 * sizeof(Blend)));
     int64_t at = 0;
+    viewBefore = c->start - 1 - c->num / c->den;
     for (int col = 0; col < columns; col++)
     {
+        const int64_t last = col ? viewTick[col - 1] : viewBefore;
+        int32_t newest[128];
+        for (int k = 0; k < 128; k++) newest[k] = -1;
         viewTick[col] = c->start + col * c->num / c->den;
         for (; at < notes && note[at].tick <= viewTick[col]; at++)
         {
@@ -249,6 +254,7 @@ static void model_make(const Case* c, int columns)
                 n->slotBelow = *slot;
                 n->keyBelow = keyTop[n->key];
                 *slot = keyTop[n->key] = (int32_t)at;
+                if (n->tick > last) newest[n->key] = (int32_t)at;
             }
             else if (*slot >= 0)
             {
@@ -260,7 +266,8 @@ static void model_make(const Case* c, int columns)
         for (int k = 0; k < 128; k++)
         {
             while (keyTop[k] >= 0 && !note[keyTop[k]].alive) keyTop[k] = note[keyTop[k]].keyBelow;
-            const int32_t t = viewTick[col] >= maxTick ? -1 : keyTop[k];
+            const int ends = newest[k] >= 0 && !note[newest[k]].alive;
+            const int32_t t = last >= maxTick ? -1 : ends ? newest[k] : keyTop[k];
             const int cell = col * 128 + k;
             top[cell] = t;
             before[cell] = count[k];
@@ -270,7 +277,7 @@ static void model_make(const Case* c, int columns)
                 float through = 1.0f;
                 for (int32_t i = t; i >= 0 && through >= BACK_THROUGH; i = note[i].keyBelow)
                 {
-                    if (!note[i].alive) continue;
+                    if (!note[i].alive && !(ends && i == t)) continue;
                     const float part = through * (float)(note[i].velocity + 1) / 128.0f;
                     const uint8_t* color = gridPalette[(note[i].channel & 0xFF)];
                     for (int j = 0; j < 3; j++) b.color[j] += part * (float)color[j];
@@ -443,7 +450,7 @@ static Bug check_loaded(const Case* c)
     {
         const int row = col % c->width;
         gcTick[row] = viewTick[col];
-        decode_columns(&grid, row, 1);
+        decode_columns(&grid, row, 1, col ? viewTick[col - 1] : viewBefore);
         check_forwards(c, col, row, 0, 0, &b);
     }
     // and from some bytes before the view, as grid_restart does, with what it knows from the end of it. by threads when it is worth it
@@ -452,14 +459,15 @@ static Bug check_loaded(const Case* c)
         const int64_t from = walk_back(viewTick[0], c->lookBack), off = Timing_OffsetAt(Timing_FindTick(from));
         walk_restart(&grid, from);
         grid.notes = 0;
-        if (from < viewTick[0] && chance(50)) sweep(&grid, viewTick[0] - 1, 0, 0); // as the one at the cursor, without columns
+        if (from < viewTick[0] && chance(50)) sweep(&grid, viewTick[0] - 1, 0, 0, 0); // as the one at the cursor, without columns
         for (int col = 0; col < c->total;)
         {
             const int n = MIN(col == 0 ? c->step0 : c->step, c->total - col), row = col % c->width;
             for (int i = 0; i < n; i++) gcTick[(row + i) % c->width] = viewTick[col + i];
+            const int64_t last = col ? viewTick[col - 1] : viewBefore;
             total.sweeps++;
-            if (sweep_parallel(&grid, viewTick[col + n - 1], row, n)) total.parallel++;
-            else sweep(&grid, viewTick[col + n - 1], row, n);
+            if (sweep_parallel(&grid, viewTick[col + n - 1], row, n, last)) total.parallel++;
+            else sweep(&grid, viewTick[col + n - 1], row, n, last);
             for (int i = 0; i < n; i++) check_forwards(c, col + i, (row + i) % c->width, off, 1, &b);
             col += n;
         }
@@ -478,13 +486,13 @@ static Bug check_loaded(const Case* c)
         {
             grid_silence(&grid);
             walk_seek(&grid, 0);
-            decode_columns(&grid, 0, n);
+            decode_columns(&grid, 0, n, viewBefore);
             col += n;
             continue;
         }
         if (!fresh && c->wrapNumbers && grid.column < BACK_COLUMNS - 15) grid.column = BACK_COLUMNS - 15; // as after many columns
         const int parts = n < 256 ? 1 : sweep_threads(); // as grid_backwards
-        grid_backwards(row, n, col > 0, fresh);
+        grid_backwards(row, n, col ? viewTick[col - 1] : viewBefore, col > 0, fresh);
         fresh = 0;
         for (int i = 0, part = 0; i < n; i++)
         {
