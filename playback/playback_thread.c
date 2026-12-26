@@ -313,6 +313,7 @@ static void play_kdmapi(int singlethread, int64_t from)
     paused = keep;
     if (getenv("SHARKMIDI_SPIN_US"))
         spin_margin = atof(getenv("SHARKMIDI_SPIN_US")) * 1e-6;
+    Sound_Start();
     if (!singlethread && !audiothread_entry())
         singlethread = 1;
     tick = from < 0 ? first_tick() : (double)from;
@@ -343,6 +344,7 @@ static void play_kdmapi(int singlethread, int64_t from)
         while (timing.tick <= clock)
         {
             // all that is due goes out as one piece, in some files thousands of ticks are due every time
+            const double when = now - (tick - (double)timing.tick) / tickscale; // by the song: what comes late has the same notes left out as if it did not
             do {
                 const int64_t block = (timing.idx >> TIMING_BLOCK_SHIFT) + 1;
                 if (block < tmBlocks && tmAnchorTick[block] <= clock && tmAnchorOff[block] - played <= piece)
@@ -352,10 +354,7 @@ static void play_kdmapi(int singlethread, int64_t from)
             } while (timing.tick <= clock && timing.off - played < piece);
             const int64_t count = timing.off;
             const uint8_t* eventptr = ev_base(&reader, played, count);
-            if (!singlethread)
-                Sound_Send(eventptr + played, eventptr + count);
-            else
-                EV_RUNS(eventptr + played, eventptr + count, st, third, key, const uint32_t head = st | (third << 16);, KDMAPI_SendDirectData(head | (key << 8)););
+            Sound_Send(eventptr + played, eventptr + count, when, singlethread);
             played = count;
             timing_idx = timing.idx;
             PUT(unsent, timing.tick);

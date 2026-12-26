@@ -17,6 +17,7 @@
 #endif
 
 #ifndef BLOCK
+#define KMIN 4             /* notes closer than 4 samples (>12 kHz) are summed */
 #define BLOCK 512 /* longest render block while playing; multiple of GRAIN dividing RINGF */
 #endif
 
@@ -101,7 +102,6 @@ typedef struct {
 #define FADE_MIN 48
 #define TAIL_MAX 192       /* max in-place replacement crossfade tail (4 ms @ 48 kHz) */
 #define TAIL_MIN_RENDER 12 /* below this gap, skip separate old-tail render */
-#define KMIN 4             /* notes closer than 4 samples (>12 kHz) are summed */
 #define KMAX (BLOCK / KMIN)
 #define LAYERS_LOAD_MAX 0.85f  /* rendering may take this part of the time, beyond there are fewer layers ... */
 #define LAYERS_LOAD_AIM 0.75f  /* ... so many that it takes this */

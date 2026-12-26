@@ -138,6 +138,8 @@ static int read_config(void) // with fontLock
     settings.numFonts = 0; // these are freed here
     settings_load(path, sizeof(path), &usual);
     audioSettings.volume = settings_volume();
+    static int limit = LIMIT_USUAL;
+    if (settings.limit != limit) Sound_SetLimit(limit = settings.limit); // otherwise it stays what it was set to with the key
     if (settings.layers != layers) Synth_SetLayers(settings.layers); // otherwise it stays what it was set to with the keys
     if (running && settings.effects != effectsOn) atomic_store(&effectsEnabled, settings.effects);
     if (running)

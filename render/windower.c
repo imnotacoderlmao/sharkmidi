@@ -224,6 +224,8 @@ static void key_callback(GLFWwindow* w, int key, int scancode, int action, int m
             singlethread = !singlethread;
             Console_NoteAs("singlethread", "singlethread is now %s.", singlethread ? C_GREEN "TRUE" C_END : C_RED "FALSE" C_END);
         }
+        if (key == GLFW_KEY_L)
+            Sound_ToggleLimit();
         if (key == GLFW_KEY_Q)
         {
             Synth_ReadConfig();

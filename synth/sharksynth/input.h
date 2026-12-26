@@ -17,17 +17,33 @@
 
 #define FEED_EVENTS (1u << 21)      // room for controller events, a power of two (12 bytes each, only touched when used)
 
-#define NOTE_DURATION_MAX 0x1FFFFu
+#define NOTE_DURATION_MAX 0x3FFFu
 #define NOTE_OPEN_SEC 1e9f
 
 // at: seconds from the start of its block, up to a sample before it. so it is as exact after an hour as at the start of a song
-// meta = duration (17 bits, milliseconds, NOTE_DURATION_MAX: open) | velocity (7 bits) << 17 | channel (4 bits) << 24 | repeats (4 bits) << 28
-// repeats: how many more notes like this one start at the same moment. the duration is the one of the longest. open ones are always alone
+// meta = duration (14 bits, milliseconds, NOTE_DURATION_MAX: open) | velocity (7 bits) << 14 | channel (4 bits) << 21 | count (7 bits) << 25
+// count: how many notes like this one start at the same moment, see note_count_code. the duration is the one of the longest. open ones are always alone
 typedef struct { float at; uint32_t meta; } Note;
 
-static inline int noteVelocity(const Note* note) { return (int)((note->meta >> 17) & 127u); }
-static inline int noteChannel(const Note* note) { return (int)((note->meta >> 24) & 15u); }
-static inline int noteCount(const Note* note) { return (int)(note->meta >> 28) + 1; }
+#define NOTE_META(velocity, channel) ((uint32_t)(velocity) << 14 | (uint32_t)(channel) << 21)
+#define NOTE_ALIKE (0x7FFu << 14)   // the velocity and the channel
+#define NOTE_ONE (1u << 25)
+static inline int noteVelocity(const Note* note) { return (int)((note->meta >> 14) & 127u); }
+static inline int noteChannel(const Note* note) { return (int)((note->meta >> 21) & 15u); }
+// up to 64 it is exact: code + 1. from there on it doubles every 16 codes, that is steps of 4.4% (0.19 dB), up to 1024
+#define NOTE_COUNT_EXACT 64
+static inline int noteCount(const Note* note)
+{
+    static const uint8_t step[16] = { 0, 3, 6, 9, 12, 15, 19, 23, 27, 31, 35, 39, 44, 49, 54, 59 };
+    const int code = (int)(note->meta >> 25);
+    return code < NOTE_COUNT_EXACT ? code + 1 : (NOTE_COUNT_EXACT + step[code & 15]) << (code - NOTE_COUNT_EXACT) / 16;
+}
+static inline uint32_t note_count_code(float count)
+{
+    if (count < NOTE_COUNT_EXACT + 0.5f) return count < 1.5f ? 0 : (uint32_t)(count - 0.5f);
+    const int code = NOTE_COUNT_EXACT + (int)(16.f * log2f(count / NOTE_COUNT_EXACT) + 0.5f);
+    return (uint32_t)(code < 127 ? code : 127);
+}
 static inline int noteOpen(const Note* note) { return (note->meta & NOTE_DURATION_MAX) == NOTE_DURATION_MAX; }
 static inline float noteEndSec(const Note* note, double blockPos)
 {

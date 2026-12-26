@@ -1156,10 +1156,7 @@ static void advanceKeyNotes(int key) {
         for (; i < keyTrack->len && noteCursorAt(cursor, keyTrack, i)->at < bucketEnd; i++) {
             const Note *note = noteCursorAt(cursor, keyTrack, i);
             int same = noteCount(note);
-            if (same > BUCKET_SCAN_CAP - scanned) {
-                same = BUCKET_SCAN_CAP - scanned;
-            }
-            scanned += same;
+            scanned++;
             int vel = noteVelocity(note);
             int ch = noteChannel(note);
             float endSec = takeNoteEnd(note, started).sec;

@@ -4,6 +4,7 @@
 #include "../playback/timer.h"
 #include "../parse/midistorage.h"
 #include "KDMAPI.h"
+#include "limit.h"
 #include "../misc/util.h"
 #include "../misc/console.h"
 #include <string.h>
@@ -12,6 +13,8 @@
 #include <pthread.h>
 
 int issynthinitiated = 0, singlethread = 1, voicefetching = 0;
+volatile int limitnotes = LIMIT_USUAL;
+static int limitwanted = LIMIT_USUAL; // what it is when it is on
 static pthread_t audio_thread;
 static atomic_int audio_quit;
 
@@ -53,10 +56,10 @@ static inline void ring_get(uint64_t at, void* dst, size_t n)
     memcpy((uint8_t*)dst + first, ring, n - first);
 }
 
-// sends the runs in [p, end), one group of events. when they don't fit in the room the audio thread has left, the last
+// gives the runs in [p, end) to the audio thread, one group of events. when they don't fit in the room the audio thread has left, the last
 // ones that do are sent, and since a packet has to start on a run, a run that is cut gets its header (status and third
 // byte) put back. a status is the only byte with bit 7 set, so the run a byte is in starts at the last one of those
-int Sound_Send(const uint8_t* p, const uint8_t* end)
+static int ring_send(const uint8_t* p, const uint8_t* end)
 {
     uint64_t w = atomic_load_explicit(&ring_w, memory_order_relaxed);
     uint64_t r = MAX(seen_r, flushed); // below flushed: the audio thread has not got to the seek yet, what it has left is stale
@@ -97,6 +100,64 @@ int Sound_Send(const uint8_t* p, const uint8_t* end)
     return 1;
 }
 
+static void send_now(const uint8_t* p, const uint8_t* end)
+{
+    EV_RUNS(p, end, st, third, key,
+        const uint32_t head = st | (third << 16);,
+        KDMAPI_SendDirectData(head | (key << 8)););
+}
+
+void Sound_Start(void) { limit_reset(); }
+
+void Sound_SetLimit(int perSample)
+{
+    limitnotes = perSample < 0 ? 0 : perSample > LIMIT_MOST ? LIMIT_MOST : perSample;
+    limitwanted = limitnotes ? limitnotes : LIMIT_USUAL;
+}
+
+void Sound_ToggleLimit(void)
+{
+    limitnotes = limitnotes ? 0 : limitwanted;
+    if (limitnotes) Console_NoteAs("limit", "at most %d notes for every sample and key", limitnotes);
+    else Console_NoteAs("limit", "all notes go to the synth");
+}
+
+#define LIMIT_PIECE 65536
+static uint8_t* limited;              // what limit.h has left of a piece
+static size_t limitedSize;
+
+void Sound_Send(const uint8_t* p, const uint8_t* end, double now, int singlethread)
+{
+    const int perSample = limitnotes;
+    while (p < end)
+    {
+        const uint8_t *from = p, *to = end;
+        if (perSample || limit_missing()) // else all of it is sent, as it is
+        {
+            const uint8_t* q = end - p > LIMIT_PIECE ? p + LIMIT_PIECE : end;
+            while (q < end && !(*q & 0x80)) q++; // up to where a run starts
+            const size_t need = (size_t)(q - p) + 1;
+            if (need > limitedSize)
+            {
+                uint8_t* more = realloc(limited, need > LIMIT_PIECE + 256 ? need : LIMIT_PIECE + 256);
+                if (more) { limited = more; limitedSize = need > LIMIT_PIECE + 256 ? need : LIMIT_PIECE + 256; }
+            }
+            if (need <= limitedSize)
+            {
+                uint8_t* last = limit_runs(p, q, limited, now, perSample);
+                *last = 0x80; // the end of the last run
+                from = limited;
+                to = last;
+            }
+            else to = q;
+            p = q;
+        }
+        else p = end;
+        if (singlethread) send_now(from, to);
+        else ring_send(from, to);
+    }
+}
+
 void Sound_Flush(void)
 {
     flushed = atomic_load_explicit(&ring_w, memory_order_relaxed);
@@ -135,10 +196,7 @@ static int send_packet(RingReader* a)
         a->freed = a->r;
         atomic_store_explicit(&ring_r, a->r, memory_order_release);
     }
-    if (sent)
-        EV_RUNS(packet, packet + len, st, third, key,
-            const uint32_t head = st | (third << 16);,
-            KDMAPI_SendDirectData(head | (key << 8)););
+    if (sent) send_now(packet, packet + len);
     return sent;
 }
 
@@ -230,6 +288,10 @@ void Sound_Close(void)
     free(ring);
     free(packet);
     ring = packet = NULL;
+    free(limited);
+    limited = NULL;
+    limitedSize = 0;
+    limit_free();
 }
 
 void AllNotesOFF(void)

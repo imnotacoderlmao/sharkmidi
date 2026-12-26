@@ -12,6 +12,7 @@ static struct
     int layers, effects;
     int stamps, adaptive;           // see stamp.h and spikes.h
     int governor;                   // see layersForLoad
+    int limit;                      // see limit.h and feed.h. sharkmidi's, the library gets what is sent to it
     int buffer;                     // milliseconds, 0: not set
     float volume;                   // 1 is the usual one
 } settings;
@@ -51,6 +52,10 @@ static const struct { const char *name, *text; } settingLines[] =
     { "governor",
       "# load governor: when the cpu can't keep up, fewer notes per key than `layers` until it can again. 1 or 0\n"
       "#governor = 0\n" },
+    { "limit",
+      "# sharkmidi only, also when it plays with another synth: notes for every sample (1/48000 s) that a key gets at most, 1 to 32. the quietest notes go first,\n"
+      "# the higher this is the more of them stay. 0: all notes go to the synth\n"
+      "#limit = 2\n" },
 };
 #define NUM_SETTINGS (int)(sizeof(settingLines) / sizeof(*settingLines))
 
@@ -134,6 +139,7 @@ static int read_settings(const char* path, unsigned* missing, int* openEnd)
         else if (!strcmp(name, "stamps")) settings.stamps = atoi(value) != 0;
         else if (!strcmp(name, "adaptive")) settings.adaptive = atoi(value) != 0;
         else if (!strcmp(name, "governor")) settings.governor = atoi(value) != 0;
+        else if (!strcmp(name, "limit")) settings.limit = atoi(value);
         else if (!strcmp(name, "volume")) settings.volume = (float)atof(value);
         else SYNTH_WARN("sharksynth: %s: there is no setting \"%s\"\n", path, name);
     }
@@ -183,6 +189,7 @@ static int settings_load(char* path, size_t size, int* usual)
     settings.stamps = 1;
     settings.adaptive = 0;
     settings.governor = 0;
+    settings.limit = 2;
     settings.volume = 1.f;
     char dir[3072];
     *usual = 0;

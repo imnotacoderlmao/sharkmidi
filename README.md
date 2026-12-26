@@ -40,6 +40,8 @@ stamps = 1
 adaptive = 1
 # load governor: when the cpu can't keep up, fewer notes per key than `layers` until it can again. 0 when it is not set
 governor = 1
+# sharkmidi only, also when it plays through KDMAPI: notes for every sample (1/48000 s) that a key gets at most, 1 to 32. the quietest notes go first, the higher this is the more of them stay. 0: all notes go to the synth. 2 when it is not set, `l` switches between this and all notes
+limit = 2
 ```
 
 ## Build Info

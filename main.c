@@ -73,6 +73,7 @@ THREAD_FN(key_thread_entry)
                 else Sound_Init(singlethread);
                 break;
             case 'f': remove_font(); break;
+            case 'l': Sound_ToggleLimit(); break;
             case '[': case ']':
                 if (Synth_Active()) Console_NoteAs("layers", "up to %d voices per key", Synth_SetLayers(key == ']' ? Synth_Layers() * 2 : Synth_Layers() / 2));
                 break;
@@ -85,7 +86,7 @@ THREAD_FN(key_thread_entry)
 int main(int argc, char* argv[])
 {
     char welcome[] = 
-    "========== sharkmidi commit #51 ==========\n"
+    "========== sharkmidi commit forgot ==========\n"
 #ifdef USE_TSC_CLOCK
     "you are using a build of sharkmidi that uses __rdtsc() for time fetches. playback might drift a little.\n"
 #endif
@@ -114,6 +115,7 @@ int main(int argc, char* argv[])
     "   space = start/pause playback\n"
     "   r = reset playback\n"
     "   b = toggle buffered sending\n"
+    "   l = toggle the limit of notes per key, off: all of them go to the synth\n"
     "   u = unload midi\n"
     "   s = music sheet style\n"
     "   d = dynamic scroll speed\n"
@@ -132,6 +134,7 @@ int main(int argc, char* argv[])
     "   space = pause playback\n"
     "   right = seek fwd, left = seek back (up and down: 10 seconds)\n"
     "   r = from the start again\n"
+    "   l = toggle the limit of notes per key, off: all of them go to the synth\n"
     "   q = reinitialize synth\n"
     #ifdef BUILTIN_SYNTH
     "   f = unload the soundfont that was added last\n"

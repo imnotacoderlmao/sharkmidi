@@ -269,7 +269,7 @@ static FeedSlice* live_make_slice(uint64_t to)
                 if (b)
                 {
                     live.notes = live_grow(live.notes, &live.capNotes, numNotes, sizeof(*live.notes));
-                    live.notes[numNotes] = (LiveNote){ { sec, NOTE_DURATION_MAX | b << 17 | ch << 24 }, (uint8_t)a, 0 };
+                    live.notes[numNotes] = (LiveNote){ { sec, NOTE_DURATION_MAX | NOTE_META(b, ch) }, (uint8_t)a, 0 };
                     if (live.open[ck].count++) live.notes[live.open[ck].last - 1].next = numNotes + 1;
                     else live.open[ck].first = numNotes + 1;
                     live.open[ck].last = ++numNotes;
