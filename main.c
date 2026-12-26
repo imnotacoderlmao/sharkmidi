@@ -14,6 +14,25 @@
 #include <stdio.h>
 #include <string.h>
 #include <stdlib.h>
+#if defined(_WIN32) || defined(_WIN64)
+#ifdef NOT_HEADLESS
+// the drivers look for these in the program: a laptop with two gpus is to use the fast one
+__declspec(dllexport) DWORD NvOptimusEnablement = 1;
+__declspec(dllexport) int AmdPowerXpressRequestHighPerformance = 1;
+#endif
+
+// a program whose window is covered or minimized gets slow cores and coarse timers on Windows 11, but this one goes on playing
+static void full_speed(void)
+{
+    PROCESS_POWER_THROTTLING_STATE state = { PROCESS_POWER_THROTTLING_CURRENT_VERSION, PROCESS_POWER_THROTTLING_EXECUTION_SPEED, 0 };
+    SetProcessInformation(GetCurrentProcess(), ProcessPowerThrottling, &state, sizeof(state)); // before Windows 10 1709 it only fails
+    #ifndef PROCESS_POWER_THROTTLING_IGNORE_TIMER_RESOLUTION
+        #define PROCESS_POWER_THROTTLING_IGNORE_TIMER_RESOLUTION 0x4
+    #endif
+    state.ControlMask |= PROCESS_POWER_THROTTLING_IGNORE_TIMER_RESOLUTION; // only Windows 11 knows it, the others refuse both then
+    SetProcessInformation(GetCurrentProcess(), ProcessPowerThrottling, &state, sizeof(state));
+}
+#endif
 #ifndef NOT_HEADLESS
 // ---- the keys, the same as in the window where there is something to do for them ----
 static volatile int playing, done;
@@ -123,6 +142,9 @@ int main(int argc, char* argv[])
 #endif
     "===========================================";
     
+#if defined(_WIN32) || defined(_WIN64)
+    full_speed();
+#endif
     puts(welcome);
     setbuf(stdout, NULL); // just for printf to print everytime its called
     Console_Init();

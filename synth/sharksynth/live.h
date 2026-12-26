@@ -79,7 +79,16 @@ static struct
     int hasKey;
     pthread_key_t key;
 } liveIn;
-static __thread LiveQueue* liveMine;
+#if defined(_WIN32) || defined(_WIN64) // for every event, see tls.h
+    #include "../../misc/tls.h"
+    static unsigned long liveSlot = TLS_NO_SLOT;
+    #define LIVE_MINE() ((LiveQueue*)TlsGetValue(liveSlot))
+    #define LIVE_MINE_SET(q) TlsSetValue(liveSlot, (q))
+#else
+    static __thread LiveQueue* liveMine;
+    #define LIVE_MINE() liveMine
+    #define LIVE_MINE_SET(q) (liveMine = (q))
+#endif
 
 typedef struct { Note note; uint8_t key; uint32_t next; } LiveNote; // next: the next note of the same channel and key in this block
 
@@ -102,7 +111,13 @@ static void inputRebase(float sec); // moves all moments the synth has kept back
 static void live_give_back(void* queue) { atomic_store_explicit(&((LiveQueue*)queue)->owned, 0, memory_order_release); }
 #ifdef __GNUC__
 // a thread that ends after the library is unloaded must not come here
-__attribute__((destructor)) static void live_unload(void) { if (liveIn.hasKey) pthread_key_delete(liveIn.key); }
+__attribute__((destructor)) static void live_unload(void)
+{
+    if (liveIn.hasKey) pthread_key_delete(liveIn.key);
+#ifdef TLS_NO_SLOT
+    if (liveSlot != TLS_NO_SLOT) TlsFree(liveSlot);
+#endif
+}
 #endif
 
 // the first event of a thread
@@ -127,7 +142,8 @@ __attribute__((noinline, cold)) static LiveQueue* live_queue_get(void)
         while (!atomic_compare_exchange_weak_explicit(&liveIn.first, &q->next, q, memory_order_release, memory_order_relaxed)) {}
     }
     pthread_setspecific(liveIn.key, q);
-    return liveMine = q;
+    LIVE_MINE_SET(q);
+    return q;
 }
 
 // the queue is full. 0: the synth is being stopped, nobody will make room
@@ -136,9 +152,8 @@ __attribute__((noinline, cold)) static int live_wait(LiveQueue* q)
     uint32_t taken;
     while (q->put - (taken = atomic_load_explicit(&q->taken, memory_order_acquire)) >= LIVE_QUEUE) // the synth empties it every few ms
     {
-        const struct timespec wait = { 0, 200000L };
         if (!atomic_load_explicit(&liveIn.running, memory_order_acquire)) return 0;
-        nanosleep(&wait, NULL);
+        os_sleep_us(200);
     }
     q->room = taken + LIVE_QUEUE;
     return 1;
@@ -156,7 +171,7 @@ static inline void liveSend(uint32_t message)
 {
     if (!atomic_load_explicit(&liveIn.running, memory_order_acquire)) return;
     const uint32_t tick = (uint32_t)LIVE_TICKS();
-    LiveQueue* q = liveMine;
+    LiveQueue* q = LIVE_MINE();
     if (__builtin_expect(!q, 0)) q = live_queue_get();
     live_push(q, tick, message);
 }
@@ -316,6 +331,9 @@ static FeedSlice* live_make_slice(uint64_t to)
 static int feedStart(void)
 {
     live_ticks_init();
+#ifdef TLS_NO_SLOT
+    if (liveSlot == TLS_NO_SLOT && (liveSlot = TlsAlloc()) == TLS_NO_SLOT) return 0;
+#endif
     if (!liveIn.hasKey) liveIn.hasKey = pthread_key_create(&liveIn.key, live_give_back) == 0;
     feedSong.held = live.held;
     return liveIn.hasKey && input_start();

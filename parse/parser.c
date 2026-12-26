@@ -970,15 +970,19 @@ static inline __attribute__((always_inline)) void out_group(MergeOut* m, uint32_
 #define RELEASE_MIN (128 * 1024) // at least this much at a time, every call is a system call
 static void give_back(const uint8_t* data, int64_t* freed, int64_t upto)
 {
-    #if !defined(_WIN32) && !defined(_WIN64)
     if (upto - *freed < RELEASE_MIN) return;
-    const uintptr_t pg = (uintptr_t)sysconf(_SC_PAGESIZE);
-    const uintptr_t a = ((uintptr_t)data + (uintptr_t)*freed + pg - 1) & ~(pg - 1), b = ((uintptr_t)data + (uintptr_t)upto) & ~(pg - 1);
-    if (b > a) madvise((void*)a, b - a, MADV_DONTNEED);
-    *freed = upto;
+    #if defined(_WIN32) || defined(_WIN64)
+    const uintptr_t pg = 4096;
     #else
-    (void)data; (void)freed; (void)upto;
+    const uintptr_t pg = (uintptr_t)sysconf(_SC_PAGESIZE);
     #endif
+    const uintptr_t a = ((uintptr_t)data + (uintptr_t)*freed + pg - 1) & ~(pg - 1), b = ((uintptr_t)data + (uintptr_t)upto) & ~(pg - 1);
+    #if defined(_WIN32) || defined(_WIN64)
+    if (b > a) DiscardVirtualMemory((void*)a, b - a); // it can be used for something else right away, and is not written to the page file
+    #else
+    if (b > a) madvise((void*)a, b - a, MADV_DONTNEED);
+    #endif
+    *freed = upto;
 }
 
 typedef struct { int64_t ev, groups; } TrackFreed;

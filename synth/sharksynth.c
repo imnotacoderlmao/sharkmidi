@@ -12,6 +12,7 @@
 #define TSF_STATIC
 #define TSF_RENDER_EFFECTSAMPLEBLOCK 32
 #define TSF_IMPLEMENTATION
+#include "sharksynth/winmath.h" // before all that calculates
 #include "sharksynth/tsf.h"
 #include "sharksynth/audio_engine.h"
 #include "audio_io.h"

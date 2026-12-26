@@ -32,10 +32,10 @@ ifeq ($(IS_DEBUG),true)
     CFLAGS  += -g -O0 -fno-omit-frame-pointer -fsanitize=address,undefined
     LDFLAGS += -g -fsanitize=address,undefined
 else
-    CFLAGS  += -O3 -fstrict-overflow -fno-math-errno -flto=auto \
+    CFLAGS  += -O3 -fstrict-overflow -fno-math-errno \
                -fno-stack-protector -fno-semantic-interposition -fno-plt \
                -fno-unwind-tables -fno-asynchronous-unwind-tables -fno-ident
-    LDFLAGS += -Wl,-rpath,'$$ORIGIN' -Wl,--gc-sections -Wl,--build-id=none -flto=auto -s
+    LDFLAGS += -Wl,-rpath,'$$ORIGIN' -Wl,--gc-sections -Wl,--build-id=none -s
 endif
 
 ifeq (${ZSTD_ON}, true)

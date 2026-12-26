@@ -32,12 +32,31 @@
     #endif
 #endif
 
+#if defined(_WIN32) || defined(_WIN64)
+// what clock_gettime does there too, but it asks for the frequency every time and divides by it twice
+static inline double mono_time(void)
+{
+    static double period; // two threads that both find it out write the same
+    double p;
+    __atomic_load(&period, &p, __ATOMIC_RELAXED);
+    LARGE_INTEGER t;
+    if (__builtin_expect(p == 0.0, 0))
+    {
+        QueryPerformanceFrequency(&t);
+        p = 1.0 / (double)t.QuadPart;
+        __atomic_store(&period, &p, __ATOMIC_RELAXED);
+    }
+    QueryPerformanceCounter(&t);
+    return (double)t.QuadPart * p; // seconds
+}
+#else
 static inline double mono_time(void)
 {
     struct timespec ts;
     clock_gettime(CLOCK_MONOTONIC, &ts);
     return ts.tv_sec + ts.tv_nsec * 1e-9;  // seconds
 }
+#endif
 
 #ifdef TSC_CLOCK
     // the calibration is shared by every file that includes this header: exactly one .c file defines TIMER_IMPL before
@@ -103,11 +122,32 @@ static inline double mono_time(void)
     static inline double get_time(void) { return mono_time(); }
 #endif
 
-static inline void os_sleep_ms(int ms)
+#if defined(_WIN32) || defined(_WIN64)
+// an ordinary wait ends at the next tick of the system's timer, and there is one only every 15.6 ms: a sleep of 1 ms takes up to that long. this gives a timer that is
+// about 0.5 ms accurate and is set to go off in us microseconds, NULL before Windows 10 1803. any thread, CloseHandle it
+static inline HANDLE os_timer_in(int64_t us)
 {
-    struct timespec ts = { ms / 1000, (ms % 1000) * 1000000L };
+    HANDLE timer = CreateWaitableTimerExW(NULL, NULL, CREATE_WAITABLE_TIMER_HIGH_RESOLUTION, TIMER_ALL_ACCESS);
+    LARGE_INTEGER due;
+    due.QuadPart = -(LONGLONG)us * 10; // negative: relative, in 100 ns
+    if (timer && !SetWaitableTimer(timer, &due, 0, NULL, NULL, FALSE)) { CloseHandle(timer); timer = NULL; }
+    return timer;
+}
+static inline void os_sleep_us(int64_t us)
+{
+    HANDLE timer = us < 100000 ? os_timer_in(us) : NULL;
+    if (!timer) { Sleep((DWORD)((us + 999) / 1000)); return; }
+    WaitForSingleObject(timer, INFINITE);
+    CloseHandle(timer);
+}
+#else
+static inline void os_sleep_us(int64_t us)
+{
+    struct timespec ts = { us / 1000000, (us % 1000000) * 1000L };
     nanosleep(&ts, NULL);
 }
+#endif
+static inline void os_sleep_ms(int ms) { os_sleep_us((int64_t)ms * 1000); }
 
 // short waits, for a thread that has to wake up close to a moment in time (get_time() seconds). a wakeup can be
 // late by the OS timer's jitter, so a caller sleeps up to a little before the moment and spins the rest

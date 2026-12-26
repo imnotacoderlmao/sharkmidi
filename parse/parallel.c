@@ -49,10 +49,35 @@ int parallel_max(void)
     return n;
 }
 
+// the ones of windows itself: a pthread_cond_t of MinGW is several objects of the kernel, and this is used in every frame that has a lot in it
+#if defined(_WIN32) || defined(_WIN64)
+    typedef SRWLOCK Lock;
+    typedef CONDITION_VARIABLE Signal;
+    #define LOCK_INIT SRWLOCK_INIT
+    #define SIGNAL_INIT CONDITION_VARIABLE_INIT
+    #define lock_take(l) AcquireSRWLockExclusive(l)
+    #define lock_try(l) TryAcquireSRWLockExclusive(l)
+    #define lock_drop(l) ReleaseSRWLockExclusive(l)
+    #define signal_wait(s, l) SleepConditionVariableSRW(s, l, INFINITE, 0)
+    #define signal_one(s) WakeConditionVariable(s)
+    #define signal_all(s) WakeAllConditionVariable(s)
+#else
+    typedef pthread_mutex_t Lock;
+    typedef pthread_cond_t Signal;
+    #define LOCK_INIT PTHREAD_MUTEX_INITIALIZER
+    #define SIGNAL_INIT PTHREAD_COND_INITIALIZER
+    #define lock_take(l) pthread_mutex_lock(l)
+    #define lock_try(l) (pthread_mutex_trylock(l) == 0)
+    #define lock_drop(l) pthread_mutex_unlock(l)
+    #define signal_wait(s, l) pthread_cond_wait(s, l)
+    #define signal_one(s) pthread_cond_signal(s)
+    #define signal_all(s) pthread_cond_broadcast(s)
+#endif
+
 // the threads are started when they are first needed, and sleep between two calls
-static pthread_mutex_t inUse = PTHREAD_MUTEX_INITIALIZER; // by one parallel_run at a time
-static pthread_mutex_t lock = PTHREAD_MUTEX_INITIALIZER;  // for the rest
-static pthread_cond_t started = PTHREAD_COND_INITIALIZER, finished = PTHREAD_COND_INITIALIZER;
+static Lock inUse = LOCK_INIT; // by one parallel_run at a time
+static Lock lock = LOCK_INIT;  // for the rest
+static Signal started = SIGNAL_INIT, finished = SIGNAL_INIT;
 static int helpers;
 static struct
 {
@@ -67,33 +92,33 @@ static void do_parts(void)
     while (job.next < job.parts)
     {
         const int part = job.next++;
-        pthread_mutex_unlock(&lock);
+        lock_drop(&lock);
         job.fn(job.ctx, part, job.parts); // the job stays as it is until all of its parts are done
-        pthread_mutex_lock(&lock);
-        if (--job.left == 0) pthread_cond_signal(&finished);
+        lock_take(&lock);
+        if (--job.left == 0) signal_one(&finished);
     }
 }
 
 static void* helper_entry(void* arg)
 {
     (void)arg;
-    pthread_mutex_lock(&lock);
+    lock_take(&lock);
     for (;;)
     {
         do_parts();
-        pthread_cond_wait(&started, &lock);
+        signal_wait(&started, &lock);
     }
     return NULL;
 }
 
 void parallel_run(int parts, void (*fn)(void* ctx, int part, int parts), void* ctx)
 {
-    if (parts <= 1 || parallel_max() == 1 || pthread_mutex_trylock(&inUse) != 0)
+    if (parts <= 1 || parallel_max() == 1 || !lock_try(&inUse))
     {
         for (int i = 0; i < parts; i++) fn(ctx, i, parts);
         return;
     }
-    pthread_mutex_lock(&lock);
+    lock_take(&lock);
     job.fn = fn;
     job.ctx = ctx;
     job.parts = job.left = parts;
@@ -105,10 +130,12 @@ void parallel_run(int parts, void (*fn)(void* ctx, int part, int parts), void* c
         pthread_detach(thread);
         helpers++;
     }
-    pthread_cond_broadcast(&started);
+    lock_drop(&lock); // or all that wake up wait for it at once
+    signal_all(&started);
+    lock_take(&lock);
     do_parts();
-    while (job.left > 0) pthread_cond_wait(&finished, &lock);
-    pthread_mutex_unlock(&lock);
-    pthread_mutex_unlock(&inUse);
+    while (job.left > 0) signal_wait(&finished, &lock);
+    lock_drop(&lock);
+    lock_drop(&inUse);
 }
 #endif

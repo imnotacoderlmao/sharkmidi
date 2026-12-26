@@ -1280,6 +1280,16 @@ static void tsf_voice_envelope_setup(struct tsf_voice_envelope* e, struct tsf_en
 #else
 #  define TSF_TLS __thread
 #endif
+/* A table for each thread, zero at first. On windows a TSF_TLS array is slow to get at, see tls.h. */
+#if defined(_WIN32) && !defined(_MSC_VER)
+#  include "../../misc/tls.h"
+#  define TSF_PER_THREAD(TYPE, NAME, N) \
+	static TlsRoom NAME##_room = TLS_ROOM_INIT; \
+	TYPE* NAME = (TYPE*)tls_room(&NAME##_room, (N) * sizeof(TYPE)); \
+	if (__builtin_expect(!NAME, 0)) abort()
+#else
+#  define TSF_PER_THREAD(TYPE, NAME, N) static TSF_TLS TYPE NAME[N]
+#endif
 static float tsf_ipowf(float b, int n)
 {
 	float r = 1.0f;
@@ -1325,10 +1335,11 @@ static void tsf_voice_lowpass_setup(struct tsf_voice_lowpass* e, float Fc)
 	e->b2 = (float)((1.0 - K * q + KK) * norm);
 }
 
+struct tsf_lowpass_memo { float fres, q, rate; int act; float a0, a1, b1, b2; };
 /* Coefficients for a cutoff in cents. (cutoff, Q, rate) -> coefficients is a pure function, memoised per thread (workers render in parallel). */
 static void tsf_voice_lowpass_cutoff(struct tsf_voice_lowpass* lp, float fres, float sampleRate)
 {
-	static TSF_TLS struct { float fres, q, rate; int act; float a0, a1, b1, b2; } memo[1024];
+	TSF_PER_THREAD(struct tsf_lowpass_memo, memo, 1024);
 	unsigned h; { unsigned a, b; memcpy(&a, &fres, 4); memcpy(&b, &lp->QInv, 4); h = ((a * 2654435761u) ^ (b * 40503u)) >> 6 & 1023u; }
 	if (memo[h].fres == fres && memo[h].q == lp->QInv && memo[h].rate == sampleRate)
 	{
@@ -1522,12 +1533,6 @@ static void tsf_render_span_mono_ref(const short* TSF_RESTRICT input, const floa
 #if defined(__x86_64__) && (defined(__GNUC__) || defined(__clang__)) && !defined(TSF_NO_AVX2)
 #include <immintrin.h>
 struct tsf_bq8 { float a0, a1, b1, b2; float hp[16]; float p[8], q[8]; float g1[8], g2[8], A[4]; int ok; };
-#if defined(_MSC_VER)
-#  define TSF_TLS2 __declspec(thread)
-#else
-#  define TSF_TLS2 __thread
-#endif
-static TSF_TLS2 struct tsf_bq8 tsf_bq8_memo[256];
 static int tsf_has_avx2 = -1;
 #define TSF_HAVE_AVX2_DISPATCH 1
 
@@ -1541,7 +1546,8 @@ static const struct tsf_bq8* tsf_bq8_get(const struct tsf_voice_lowpass* lp)
 {
 	unsigned a, b, c, d; memcpy(&a, &lp->a0, 4); memcpy(&b, &lp->a1, 4); memcpy(&c, &lp->b1, 4); memcpy(&d, &lp->b2, 4);
 	unsigned h = ((a * 2654435761u) ^ (b * 40503u) ^ (c * 2246822519u) ^ (d * 3266489917u)) >> 8 & 255u;
-	struct tsf_bq8* m = &tsf_bq8_memo[h];
+	TSF_PER_THREAD(struct tsf_bq8, memo, 256);
+	struct tsf_bq8* m = &memo[h];
 	if (m->ok && m->a0 == lp->a0 && m->a1 == lp->a1 && m->b1 == lp->b1 && m->b2 == lp->b2) return m;
 	float a0 = lp->a0, a1 = lp->a1, b1 = lp->b1, b2 = lp->b2, hh[8], *pp = m->p, *qq = m->q;
 	hh[0] = a0; hh[1] = a1 - b1 * a0; hh[2] = a0 - b1 * hh[1] - b2 * hh[0];
