@@ -2,7 +2,7 @@
 #define PLAYBACK_THREAD_H
 #include <stdint.h>
 #include <stdatomic.h>
-void StartPlayback(int singlethread);
+void StartPlayback(void);
 void Playback_StopAndWait(void); // blocks until the playback loop has fully exited
 extern int64_t playednotes, notespersec;
 extern volatile int stopping;

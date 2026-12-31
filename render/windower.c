@@ -47,8 +47,8 @@ static void run_playlist(playlist_t* playlist)
         if (quitting) return;
         if (load_midi(files[i]))
         {
-            Console_Note("%d/%d files played, %s is up next\n", i + 1, playlist_cnt, files[i]);
-            StartPlayback(singlethread);
+            Console_Note("%d/%d files played, %s is up next\n", i + 2, playlist_cnt, files[i]);
+            StartPlayback();
             if (quitting) return; // Window_Shutdown unloads it
             Renderer_ResetForUnload();
             UnloadMIDI();
@@ -69,7 +69,7 @@ static void run_load(char* filepath)
 static void ensure_synth(void)
 {
     if (!issynthinitiated && !Synth_Active())
-        Sound_Init(singlethread);
+        Sound_Init();
 }
 
 // every change of the soundfonts has a thread of its own, but they are done in the order they were asked for: that decides which one plays an instrument
@@ -97,7 +97,7 @@ static void run_remove_font(unsigned turn)
     font_begin(turn);
     if (!quitting && Synth_Fonts())
     {
-        if (Synth_Fonts() == 1 && !stopping && !issynthinitiated) Sound_Init(singlethread); // it goes on with that one
+        if (Synth_Fonts() == 1 && !stopping && !issynthinitiated) Sound_Init(); // it goes on with that one
         if (!Synth_RemoveFont()) Console_NoteAs("soundfonts", "no soundfonts left, KDMAPI plays again");
     }
     font_end();
@@ -138,15 +138,15 @@ static void run_first(const char* filepath)
 {
     if (!load_midi(filepath)) return;
     ensure_synth();
-    if (!quitting) StartPlayback(singlethread);
+    if (!quitting) StartPlayback();
 }
 
 THREAD_FN(first_thread_entry) { run_first((const char*)arg); THREAD_DONE; }
-THREAD_FN(playback_thread_entry) { StartPlayback((int)(intptr_t)arg); THREAD_DONE; }
+THREAD_FN(playback_thread_entry) { StartPlayback(); THREAD_DONE; }
 THREAD_FN(remove_font_thread_entry) { run_remove_font((unsigned)(uintptr_t)arg); THREAD_DONE; }
 THREAD_FN(drop_thread_entry) { run_drop((drop_t*)arg); THREAD_DONE; }
 
-static void spawn_playback_thread(int singlethread) { spawn_thread(playback_thread_entry, (void*)(intptr_t)singlethread); }
+static void spawn_playback_thread(void) { spawn_thread(playback_thread_entry, NULL); }
 
 static GLFWwindow* win;
 
@@ -169,7 +169,7 @@ static void key_callback(GLFWwindow* w, int key, int scancode, int action, int m
             if (stopping)
             {
                 ensure_synth();
-                spawn_playback_thread(singlethread);
+                spawn_playback_thread();
             }
             else
                 clock_pause();
@@ -219,18 +219,13 @@ static void key_callback(GLFWwindow* w, int key, int scancode, int action, int m
             vsync = !vsync;
             glfwSwapInterval(vsync);
         }
-        if (key == GLFW_KEY_B)
-        {
-            singlethread = !singlethread;
-            Console_NoteAs("singlethread", "singlethread is now %s.", singlethread ? C_GREEN "TRUE" C_END : C_RED "FALSE" C_END);
-        }
         if (key == GLFW_KEY_L)
             Sound_ToggleLimit();
         if (key == GLFW_KEY_Q)
         {
             Synth_ReadConfig();
             if (Synth_Active()) Synth_Reset();
-            else Sound_Init(singlethread);
+            else Sound_Init();
         }
         if (key == GLFW_KEY_F)
             spawn_thread(remove_font_thread_entry, (void*)(uintptr_t)fontTurns++); // the others are loaded again, that can take a while
@@ -238,8 +233,6 @@ static void key_callback(GLFWwindow* w, int key, int scancode, int action, int m
             enablepitchbendvisualizations = !enablepitchbendvisualizations;
         if (key == GLFW_KEY_M)
             stretchmeasures = !stretchmeasures;
-        if (key == GLFW_KEY_R)
-            stopping = 1;
         if (key == GLFW_KEY_G)
             EnableGlow = !EnableGlow;
     }
@@ -283,6 +276,8 @@ static void key_callback(GLFWwindow* w, int key, int scancode, int action, int m
             else
                 WindowTicks = (WindowTicks * 1.1) + 1;   
         }
+        if (key == GLFW_KEY_R)
+            stopping = 1;
     }
 }
 

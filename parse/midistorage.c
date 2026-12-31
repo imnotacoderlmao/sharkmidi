@@ -1,6 +1,5 @@
 #include "midistorage.h"
 #include "parallel.h"
-#include "../misc/console.h"
 #include <stddef.h>
 #include <stdio.h>
 #include <stdlib.h>

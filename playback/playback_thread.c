@@ -296,7 +296,7 @@ static double first_tick(void)
 }
 
 // sends the events to KDMAPI when they are due, from tick `from` on (-1: the start) until it is told to stop or the builtin synth takes over
-static void play_kdmapi(int singlethread, int64_t from)
+static void play_kdmapi(int64_t from)
 {
     const int keep = from >= 0 && paused;
     EvReader reader = {0};
@@ -314,8 +314,6 @@ static void play_kdmapi(int singlethread, int64_t from)
     if (getenv("SHARKMIDI_SPIN_US"))
         spin_margin = atof(getenv("SHARKMIDI_SPIN_US")) * 1e-6;
     Sound_Start();
-    if (!singlethread && !audiothread_entry())
-        singlethread = 1;
     tick = from < 0 ? first_tick() : (double)from;
     resync_tempo_cursor();
     if (from > 0)
@@ -326,7 +324,9 @@ static void play_kdmapi(int singlethread, int64_t from)
         played = timing.off;
         while (sysex->tick < from) sysex++;
     }
-    const int64_t piece = singlethread ? SEND_BYTES_DIRECT : SEND_BYTES;
+    //const int64_t piece = singlethread ? SEND_BYTES_DIRECT : SEND_BYTES;
+    // dummy, buffered sends removed since it was just to skip events gracefully
+    const int64_t piece = SEND_BYTES_DIRECT;
     while(!stopping && !Synth_Active())
     {
         int64_t clock = (int64_t)clock_getTick();
@@ -338,8 +338,6 @@ static void play_kdmapi(int singlethread, int64_t from)
             played = timing.off;
             while (sysex > sysexArr && sysex->tick > clock)
                 sysex--;
-            if (!singlethread)
-                Sound_Flush();
         }
         while (timing.tick <= clock)
         {
@@ -354,7 +352,7 @@ static void play_kdmapi(int singlethread, int64_t from)
             } while (timing.tick <= clock && timing.off - played < piece);
             const int64_t count = timing.off;
             const uint8_t* eventptr = ev_base(&reader, played, count);
-            Sound_Send(eventptr + played, eventptr + count, when, singlethread);
+            Sound_Send(eventptr + played, eventptr + count, when);
             played = count;
             timing_idx = timing.idx;
             PUT(unsent, timing.tick);
@@ -377,8 +375,6 @@ static void play_kdmapi(int singlethread, int64_t from)
         if (clock < next)
             wait_for_next_tick(next);
     }
-    if (!singlethread)
-        audiothread_join();
     AllNotesOFF();
     ev_reader_free(&reader);
 }
@@ -443,7 +439,7 @@ static void play_builtin(int64_t from)
     Synth_Stop();
 }
 
-void StartPlayback(int singlethread)
+void StartPlayback(void)
 {
     if (!midiloaded)
     {
@@ -462,7 +458,7 @@ void StartPlayback(int singlethread)
     while (!stopping) // soundfonts can be loaded and unloaded in the middle of it, then the other synth goes on
     {
         if (Synth_Active()) play_builtin(from);
-        else if (issynthinitiated) play_kdmapi(singlethread, from);
+        else if (issynthinitiated) play_kdmapi(from);
         else break;
         from = current_clock;
     }
