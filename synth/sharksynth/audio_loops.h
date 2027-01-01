@@ -310,6 +310,8 @@ static void loopTendKey(int key) {
     }
 }
 
+static void renderVoiceBent(tsf *sf, struct tsf_voice *voice, float *mono, int start, int length);
+
 /* Plays the groups of a key. */
 static void loopRenderKey(int key, struct tsf_lanes *lanes, int frames, float *out) {
     tsf source = *audioEngine.soundFont; /* with a group's buffer in place of the samples */
@@ -319,7 +321,13 @@ static void loopRenderKey(int key, struct tsf_lanes *lanes, int frames, float *o
         source.floatSamples = g->buffer;
         if (!tsf_lanes_add(&source, lanes, &g->voice, 0, frames, out)) {
             float mono[BLOCK] = {0};
-            tsf_voice_render_mono(&source, &g->voice, mono, frames);
+            renderVoiceBent(&source, &g->voice, mono, 0, frames);
+            if (tsf_curveChannels >> (g->voice.playingChannel & 15) & 1) {
+                const float *curve = tsf_curve[g->voice.playingChannel & 15];
+                for (int s = 0; s < frames; s++) {
+                    mono[s] *= curve[s / TSF_RENDER_EFFECTSAMPLEBLOCK];
+                }
+            }
             mixMono(mono, out, frames, voiceMixOf(&g->voice));
         }
     }

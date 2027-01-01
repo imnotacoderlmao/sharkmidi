@@ -26,6 +26,8 @@ void Console_Init(void);  // before that everything is printed plainly. undone b
 void Console_Close(void);
 
 void Console_Block(const char* fmt, ...) CONSOLE_FORMAT(1, 2);                      // takes the place of the last one. it scrolls by as usual text when it is too high for the terminal, and at the end
+void Console_BlockLive(const char* fmt, ...) CONSOLE_FORMAT(1, 2);                  // a block that is about to be replaced: never scrolls by, cut off when too high
+int Console_IsLive(void);                                                           // whether things are drawn over, not just printed
 void Console_Note(const char* fmt, ...) CONSOLE_FORMAT(1, 2);                       // goes away after a while. can have several lines
 void Console_NoteAs(const char* tag, const char* fmt, ...) CONSOLE_FORMAT(2, 3);    // takes the place of the last one with the same tag
 void Console_Warn(const char* fmt, ...) CONSOLE_FORMAT(1, 2);                       // stays longer, and for good if the program ends meanwhile

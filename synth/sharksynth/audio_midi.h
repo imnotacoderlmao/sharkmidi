@@ -488,15 +488,148 @@ static void skipMidiEventsTo(float targetSec) {
     }
 }
 
+/* Volume, expression, the pedals and pitch bends take effect at their own time, not at the start of the block. A channel whose volume moves within the block gets
+ * the loudest value of the block as its gain, and tsf_curve brings it down to what it is at each effect chunk. */
+static struct {
+    float ref[16];         /* that gain */
+    double pedalUpSec[16]; /* when a pedal was last let go in this block */
+} ccNow;
+
+/* aggressive_convolution: which channels' pitch wheels jitter (go back and forth many times a second, as in noise made with bends). Their stamped
+ * notes are bent together on the output, see stamp.h. Sweeps and vibrato don't count. */
+#define JITTER_MEMORY 0.1 /* seconds the turns of a wheel are counted over */
+#define JITTER_TURNS 8.f
+static atomic_int aggressiveConvolution = 1;
+
+/* linear_coalesce: notes that start together are the same wave on top of itself, so merged into one they are as loud as the voices would be:
+ * amplitudes add. Off, their powers add, which is quieter: 4 notes are as loud as 2. Notes that hit a voice that already sounds are out of
+ * phase with it either way, and add in power. */
+static atomic_int linearCoalesce = 0;
+static inline float mergeCap(void) { return atomic_load_explicit(&linearCoalesce, memory_order_relaxed) ? GMAX_LINEAR : GMAX; }
+static inline float mergeTogether(float a, float b) {
+    return atomic_load_explicit(&linearCoalesce, memory_order_relaxed) ? a + b : sqrtf(a * a + b * b);
+}
+static struct {
+    unsigned channels; /* those found to jitter, until the next seek */
+    struct { int wheel, way; double sec; float turns; } channel[16];
+} jitter;
+
+static void jitterHear(int channelIdx, int wheel, double sec) {
+    int way = (wheel > jitter.channel[channelIdx].wheel) - (wheel < jitter.channel[channelIdx].wheel);
+    jitter.channel[channelIdx].wheel = wheel;
+    if (!way) {
+        return;
+    }
+    if (way == -jitter.channel[channelIdx].way) {
+        double since = sec - jitter.channel[channelIdx].sec;
+        jitter.channel[channelIdx].turns = jitter.channel[channelIdx].turns * expf((float)(-fmax(since, 0.0) / JITTER_MEMORY)) + 1.f;
+        jitter.channel[channelIdx].sec = sec;
+        if (jitter.channel[channelIdx].turns >= JITTER_TURNS) {
+            jitter.channels |= 1u << channelIdx;
+        }
+    }
+    jitter.channel[channelIdx].way = way;
+}
+
+/* The channel's gain at a sample of the block */
+static inline float channelGainAt(int channelIdx, int offset) {
+    if (!(tsf_curveChannels >> channelIdx & 1)) {
+        return audioEngine.channels[channelIdx].gain;
+    }
+    int chunk = offset / TSF_RENDER_EFFECTSAMPLEBLOCK;
+    return ccNow.ref[channelIdx] * tsf_curve[channelIdx][chunk < TSF_CURVE_CHUNKS ? chunk : TSF_CURVE_CHUNKS - 1];
+}
+
+/* After a block in which volumes moved: back to the last value, for the voices too */
+static void settleChannelCurves(void) {
+    for (unsigned left = tsf_curveChannels, c = 0; left; left >>= 1, c++) {
+        if (left & 1) {
+            ChannelState *ch = &audioEngine.channels[c];
+            channelRecomputeGain(ch);
+            ch->dirtyGain = 1;
+            audioEngine.dirtyChannelMask |= 1 << c;
+        }
+    }
+    tsf_curveChannels = 0;
+}
+
+static void applyTimedEvent(const MidiEvent *ev) {
+    int reset = ev->type == MIDI_EV_SYS_RESET;
+    int cc = ev->type == MIDI_EV_CC ? ev->cc : -1;
+    int gainMay = reset || cc == 7 || cc == 11 || cc == 39 || cc == 43 || cc == 121;
+    int pedalMay = reset || cc == 64 || cc == 69 || cc == 121;
+    /* the wheel, its range and tuning */
+    int pitchMay = reset || cc == 121 || cc == 6 || cc == 38 || cc == 96 || cc == 97 || ev->type == MIDI_EV_PITCH || ev->type == MIDI_EV_PARAM;
+    if (!gainMay && !pedalMay && !pitchMay) {
+        applyChannelEvent(ev, 1);
+        return;
+    }
+    int first = reset ? 0 : ev->channel & 15, last = reset ? 15 : first;
+    float before[16], pitchBefore[16];
+    uint8_t held[16];
+    for (int c = first; c <= last; c++) {
+        before[c] = audioEngine.channels[c].gain;
+        held[c] = audioEngine.channels[c].sustain;
+        if (pitchMay) {
+            channelRecomputePitch(&audioEngine.channels[c]);
+            pitchBefore[c] = audioEngine.channels[c].pitchSemis;
+        }
+    }
+    applyChannelEvent(ev, 1);
+    if (ev->type == MIDI_EV_PITCH && audioEngine.song->held) { /* live input; a file's are read ahead, see stampScanEvents */
+        jitterHear(ev->channel & 15, ev->value & 0x3FFF, ev->time.sec);
+    }
+    double offset = (ev->time.sec - audioEngine.blockStartPos) * RATE / audioEngine.blockSpeed;
+    int chunk = offset <= 0.0 ? 0 : (int)(offset / TSF_RENDER_EFFECTSAMPLEBLOCK + 0.5);
+    for (int c = first; c <= last; c++) {
+        ChannelState *ch = &audioEngine.channels[c];
+        if (held[c] && !ch->sustain) {
+            ccNow.pedalUpSec[c] = ev->time.sec;
+        }
+        if (pitchMay) {
+            channelRecomputePitch(ch);
+            if (ch->pitchSemis != pitchBefore[c]) { /* in semitones until all events are read */
+                if (!(tsf_bendChannels >> c & 1)) {
+                    tsf_bendChannels |= 1u << c;
+                    for (int k = 0; k < TSF_CURVE_CHUNKS; k++) {
+                        tsf_bend[c][k] = pitchBefore[c];
+                    }
+                }
+                for (int k = chunk; k < TSF_CURVE_CHUNKS; k++) {
+                    tsf_bend[c][k] = ch->pitchSemis;
+                }
+            }
+        }
+        if (!gainMay) {
+            continue;
+        }
+        channelRecomputeGain(ch);
+        if (ch->gain == before[c]) {
+            continue;
+        }
+        if (!(tsf_curveChannels >> c & 1)) {
+            tsf_curveChannels |= 1u << c;
+            for (int k = 0; k < TSF_CURVE_CHUNKS; k++) {
+                tsf_curve[c][k] = before[c];
+            }
+        }
+        for (int k = chunk; k < TSF_CURVE_CHUNKS; k++) {
+            tsf_curve[c][k] = ch->gain;
+        }
+    }
+}
+
 static void applyMidiEventsUpTo(double limitSec) {
     clearAllChannelDirtyFlags();
+    settleChannelCurves();
+    tsf_bendChannels = 0;
     if (!audioEngine.song || !audioEngine.song->numEvents) {
         return;
     }
     int scanned = 0;
     while (peekNextMidiEvent() && audioEngine.nextMidiEvent.time.sec < limitSec) {
         audioEngine.hasNextMidiEvent = 0;
-        applyChannelEvent(&audioEngine.nextMidiEvent, 1);
+        applyTimedEvent(&audioEngine.nextMidiEvent);
         if (++scanned >= EV_SCAN_CAP) {
             skipMidiEventsTo((float)limitSec);
             break;
@@ -514,6 +647,33 @@ static void applyMidiEventsUpTo(double limitSec) {
         }
         if (ch->dirtyPitch) {
             channelRecomputePitch(ch);
+        }
+        if (tsf_bendChannels >> chIdx & 1) {
+            int moves = 0;
+            for (int k = 0; k < TSF_CURVE_CHUNKS; k++) {
+                moves |= tsf_bend[chIdx][k] != ch->pitchSemis;
+                tsf_bend[chIdx][k] = powf(2.f, (tsf_bend[chIdx][k] - ch->pitchSemis) / 12.f);
+            }
+            if (!moves) {
+                tsf_bendChannels &= ~(1u << chIdx);
+            }
+        }
+        if (tsf_curveChannels >> chIdx & 1) {
+            float ref = 0.f;
+            int moves = 0;
+            for (int k = 0; k < TSF_CURVE_CHUNKS; k++) {
+                ref = fmaxf(ref, tsf_curve[chIdx][k]);
+                moves |= tsf_curve[chIdx][k] != ch->gain;
+            }
+            if (!moves || ref <= 0.f) { /* changed at the very start of the block */
+                tsf_curveChannels &= ~(1u << chIdx);
+                continue;
+            }
+            for (int k = 0; k < TSF_CURVE_CHUNKS; k++) {
+                tsf_curve[chIdx][k] /= ref;
+            }
+            ccNow.ref[chIdx] = ch->gain = ref;
+            ch->gainDB = (ref > 1e-6f) ? tsf_gainToDecibels(ref) : -120.f;
         }
     }
 }

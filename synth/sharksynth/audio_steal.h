@@ -255,7 +255,7 @@ static void queueVoiceRetrig(int key, int voiceIdx, int channelIdx, int offset, 
         if (queueFull || tooClose) {
             float prevAmp = prev->gain * velocityCurve(prev->velocity);
             float newAmp = gain * velocityCurve(velocity);
-            float combined = sqrtf(prevAmp * prevAmp + newAmp * newAmp);
+            float combined = offset - prev->offset < RMIN ? mergeTogether(prevAmp, newAmp) : sqrtf(prevAmp * prevAmp + newAmp * newAmp);
             if (velocity > prev->velocity) {
                 prev->velocity = velocity;
                 prev->info = info;
@@ -263,7 +263,7 @@ static void queueVoiceRetrig(int key, int voiceIdx, int channelIdx, int offset, 
             }
             float prevVelCurve = velocityCurve(prev->velocity);
             float newGain = combined / (prevVelCurve > 0.f ? prevVelCurve : 1.f);
-            prev->gain = newGain > GMAX ? GMAX : newGain;
+            prev->gain = newGain > mergeCap() ? mergeCap() : newGain;
             if (offset > prev->offset && queueFull) {
                 prev->offset = offset;
                 prev->advanceSamples = advanceSamples;
@@ -469,8 +469,8 @@ static int triggerNoteVoice(int key, int channelIdx, int velocity, NoteEnd end, 
 
     float velAmp = velocityCurve(velocity);
     float gain = gainIn > 0.f ? gainIn : 1.f;
-    if (gain > GMAX) {
-        gain = GMAX;
+    if (gain > mergeCap()) {
+        gain = mergeCap();
     }
 
     const KeyRegionList *kr = &audioEngine.presets[presetIdx].keyRegions[key];
@@ -762,12 +762,18 @@ static void syncKeyChannelStates(int key) {
         if (ch->dirtySustain) {
             slot->sustainHeld = 0;
         }
+        /* a pedal let go and pressed again within the block still ends what had ended before */
+        int up = ch->dirtySustain && slot->endSec <= ccNow.pedalUpSec[chIdx];
         int shouldRelease = (ch->allNotesOff && !ch->sustain && !slot->sostenutoHeld) ||
-                            ((ch->dirtySustain || ch->dirtySostenuto) &&
-                             slot->endSec <= audioEngine.blockEventLimit &&
-                             !ch->sustain && !slot->sostenutoHeld);
+                            (((ch->dirtySustain && (up || !ch->sustain)) || (ch->dirtySostenuto && !ch->sustain)) &&
+                             slot->endSec <= audioEngine.blockEventLimit && !slot->sostenutoHeld);
         if (!slot->isReleasing && shouldRelease) {
-            slotReleaseAt(slot, 0);
+            int at = 0;
+            if (ch->dirtySustain && !ch->allNotesOff) { /* when the pedal went up, or the note ended if that was later */
+                int upAt = blockSampleOffset(ccNow.pedalUpSec[chIdx]), endAt = blockSampleOffset(slot->endSec);
+                at = upAt > endAt ? upAt : endAt;
+            }
+            slotReleaseAt(slot, at);
             keyRingHeapUpdate(ring, i);
         }
         if (ch->dirtyGain || ch->dirtyPan || ch->dirtySends || ch->dirtyPitch || ch->dirtyFilter || ch->dirtyVibrato || ch->dirtyRelease) {
@@ -807,7 +813,7 @@ static void kickVoiceSlot(int key, VoiceSlot *slot, int offset, float amp) {
     slot->levelBlock = -1;
     if (slot->kickCount > 0 && (offset - kicks[count - 1].offset < KMIN || count == KMAX)) {
         float prev = kicks[count - 1].amp;
-        kicks[count - 1].amp = sqrtf(prev * prev + amp * amp);
+        kicks[count - 1].amp = offset - kicks[count - 1].offset < KMIN ? mergeTogether(prev, amp) : sqrtf(prev * prev + amp * amp);
     } else {
         kicks[count] = (NoteKick){ offset, amp };
         audioEngine.numKicks[key] = count + 1;
@@ -988,7 +994,13 @@ static void stampsToVoices(int key) {
         if (!n) {
             continue;
         }
-        if (!(audioEngine.dirtyChannelMask >> c & 1) && stampFollows(ch)) {
+        int changed = audioEngine.dirtyChannelMask >> c & 1;
+        int bent = ch->dirtyPitch && !(stamps.warp >> c & 1);
+        if (changed && (ch->dirtyGain || ch->dirtyPitch) && !ch->dirtyPan && !ch->dirtySends && !bent && !ch->dirtyFilter && !ch->dirtyVibrato && !ch->dirtyRelease &&
+            !ch->dirtySustain && !ch->dirtySostenuto && !ch->allNotesOff && !ch->allSoundOff) {
+            changed = k->open[k->openHead[c]].kind->bus == 0; /* notes on a bus follow the volume; the oldest are the ones that may not be */
+        }
+        if (!changed && stampFollows(ch) && !ch->sustain) {
             n = 0; /* only the ones that are too old, if there are any, and those before them */
             for (int i = k->openHead[c], note = 0; i && now - k->open[i].start > (int)(0.25f * RATE); i = k->open[i].next) { /* the shortest stamps are for 0.25 s */
                 const StampOpen *o = &k->open[i];
@@ -1145,6 +1157,8 @@ static void advanceKeyNotes(int key) {
         }
 
         double sumSq = 0.0;
+        const int linear = atomic_load_explicit(&linearCoalesce, memory_order_relaxed);
+        double sumAmp[16] = { 0 }, sumAll = 0.0; /* for linear_coalesce */
         int maxVel = 0;
         int maxCh = 0;
         int count = 0;
@@ -1172,6 +1186,10 @@ static void advanceKeyNotes(int key) {
                 hasPitched = 1;
             }
             sumSq += (double)vn * vn * same;
+            if (linear) {
+                sumAmp[ch] += (double)vn * same;
+                sumAll += (double)vn * same;
+            }
             if (vel > maxVel) {
                 maxVel = vel;
                 maxCh = ch;
@@ -1181,7 +1199,7 @@ static void advanceKeyNotes(int key) {
             }
             count += same;
 
-            if (sumSq >= GMAX2 || scanned >= BUCKET_SCAN_CAP) {
+            if ((linear ? sumAll >= GMAX_LINEAR : sumSq >= GMAX2) || scanned >= BUCKET_SCAN_CAP) {
                 uint32_t jumpIdx = findKeyStartIndex(cursor, keyTrack, (float)bucketEnd);
                 if (jumpIdx > i + 1) {
                     for (uint32_t k = i + 1; k < jumpIdx; k++) {
@@ -1197,9 +1215,27 @@ static void advanceKeyNotes(int key) {
 
         if (hasPitched && maxVel > 0) {
             float maxVelAmp = velocityCurve(maxVel);
-            float gain = (float)sqrt(sumSq) / maxVelAmp;
-            if (gain > GMAX) {
-                gain = GMAX;
+            float total = (float)sqrt(sumSq);
+            if (linear) { /* channels with the same instrument play the same wave, different ones don't */
+                double power = 0.0;
+                for (int a = 0; a < 16; a++) {
+                    if (sumAmp[a] == 0.0) {
+                        continue;
+                    }
+                    double alike = sumAmp[a];
+                    for (int b = a + 1; b < 16; b++) {
+                        if (audioEngine.channels[b].presetIndex == audioEngine.channels[a].presetIndex) {
+                            alike += sumAmp[b];
+                            sumAmp[b] = 0.0;
+                        }
+                    }
+                    power += alike * alike;
+                }
+                total = (float)sqrt(power);
+            }
+            float gain = total / maxVelAmp;
+            if (gain > mergeCap()) {
+                gain = mergeCap();
             }
             emitNoteEvent(key, maxCh, maxVel, gain, (NoteEnd){ maxEnd, started[maxCh] - 1 }, onsetOffset, count > 1 ? count - 1 : 0, &trigsLeft);
         }

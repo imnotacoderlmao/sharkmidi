@@ -1297,6 +1297,16 @@ static float tsf_ipowf(float b, int n)
 	return r;
 }
 
+/* Channel volume that moves within a block: for the channels in tsf_curveChannels, the gain of each effect chunk of the block, as a part of the
+   gain the voice has. Set between blocks. */
+#define TSF_CURVE_CHUNKS (512 / TSF_RENDER_EFFECTSAMPLEBLOCK + 1)
+static unsigned int tsf_curveChannels;
+static float tsf_curve[16][TSF_CURVE_CHUNKS];
+/* Pitch bends within a block, likewise: for the channels in tsf_bendChannels, the pitch of each effect chunk as a ratio to the one the voice has,
+   which is that of the block's end. */
+static unsigned int tsf_bendChannels;
+static float tsf_bend[16][TSF_CURVE_CHUNKS];
+
 /* A releasing voice is dropped once level*gain falls under this linear amplitude (default 1e-4 = -80 dB; 1e-3 = -60 dB). Set via SHARKSYNTH_RELEASE_DB. */
 static float tsf_releaseKill = 1e-4f;
 /* How far (in cents) a moving cutoff may run before the lane renderer recomputes the filter; exact again at the end of each block. 0 = follow every step. */
@@ -2711,6 +2721,20 @@ TSF_AVX2_FN static int tsf_bus_add_steady(tsf* f, struct tsf_lanes* B, struct ts
 			if (two) { _mm256_storeu_ps(gainHi + k, high); _mm256_storeu_ps(gainLo + k, _mm256_sub_ps(g, high)); w = _mm256_add_ps(w, wStep); } else _mm256_storeu_ps(gainLo + k, g);
 			g = (curved ? _mm256_mul_ps(g, gStep) : _mm256_add_ps(g, gStep));
 		}
+		if (tsf_curveChannels >> (u->playingChannel & 15) & 1)
+		{
+			/* the channel's volume at the middle of each group */
+			const float* curve = tsf_curve[u->playingChannel & 15];
+			const __m256i lastChunk = _mm256_set1_epi32(TSF_CURVE_CHUNKS - 1);
+			__m256 t = _mm256_fmadd_ps(index, _mm256_broadcast_ss(&step[i]), TSF_SET1(start[i] + 0.5f * TSF_LANES_FX));
+			for (int k = 0; k < groups[i] + ramp; k += 8, t = _mm256_add_ps(t, TSF_SET1(step[i] * 8.0f)))
+			{
+				const __m256i chunk = _mm256_max_epi32(_mm256_setzero_si256(), _mm256_min_epi32(lastChunk, _mm256_cvttps_epi32(_mm256_mul_ps(t, TSF_SET1(1.0f / TSF_LANES_FX)))));
+				const __m256 c = _mm256_i32gather_ps(curve, chunk, 4);
+				_mm256_storeu_ps(gainLo + k, _mm256_mul_ps(_mm256_loadu_ps(gainLo + k), c));
+				if (two) _mm256_storeu_ps(gainHi + k, _mm256_mul_ps(_mm256_loadu_ps(gainHi + k), c));
+			}
+		}
 		const __m256i taps01 = _mm256_set1_epi32(tap01[i]), taps23 = _mm256_set1_epi32(tap23[i]);
 		if (two) { if (ramp) tsf_bus_mix(lo, hi, in, taps01, taps23, groups[i], gainLo, gainHi, 1, 1); else tsf_bus_mix(lo, hi, in, taps01, taps23, groups[i], gainLo, gainHi, 0, 1); }
 		else { if (ramp) tsf_bus_mix(lo, TSF_NULL, in, taps01, taps23, groups[i], gainLo, TSF_NULL, 1, 0); else tsf_bus_mix(lo, TSF_NULL, in, taps01, taps23, groups[i], gainLo, TSF_NULL, 0, 0); }
@@ -2841,7 +2865,9 @@ static int tsf_lanes_add_until(tsf* f, struct tsf_lanes* B, struct tsf_voice* v,
 	const struct tsf_region* region = v->region;
 	const int n = frames - start, lane = B->count; const float rate = f->outSampleRate;
 	const TSF_BOOL looping = (v->loopStart < v->loopEnd && v->loopEnd < region->end);
-	const TSF_BOOL dynamicPitch = (region->modLfoToPitch || region->modEnvToPitch || v->vibToPitch != 0.0f);
+	const TSF_BOOL modulatedPitch = (region->modLfoToPitch || region->modEnvToPitch || v->vibToPitch != 0.0f);
+	const float* bend = (tsf_bendChannels >> (v->playingChannel & 15) & 1) ? tsf_bend[v->playingChannel & 15] : TSF_NULL;
+	const TSF_BOOL dynamicPitch = (modulatedPitch || bend);
 	if (!tsf_has_avx2 || n <= 0 || frames > TSF_LANES_MAXN || frames % TSF_LANES_FX || (start && v->fxPos) || rate < 40000.0f) return 0;
 	if (start && (v->lowpass.z1 != 0.0f || v->lowpass.z2 != 0.0f)) return 0; /* goes on in the middle of the block: its filter state would be let out at the block's start */
 	if (stop >= 0 && looping && region->loop_mode == TSF_LOOPMODE_SUSTAIN) return 0; /* the release ends its loop */
@@ -2937,7 +2963,13 @@ static int tsf_lanes_add_until(tsf* f, struct tsf_lanes* B, struct tsf_voice* v,
 				on = (cents <= 13500.0f); B->cents[c][lane] = lastCents = cents;
 			}
 			double ratio = 1.0;
-			if (dynamicPitch) ratio = tsf_timecents2Secsd(v->pitchInputTimecents + (v->modlfo.level * (float)region->modLfoToPitch + v->viblfo.level * v->vibToPitch + v->modenv.level * (float)region->modEnvToPitch)) * v->pitchOutputFactor;
+			if (modulatedPitch) ratio = tsf_timecents2Secsd(v->pitchInputTimecents + (v->modlfo.level * (float)region->modLfoToPitch + v->viblfo.level * v->vibToPitch + v->modenv.level * (float)region->modEnvToPitch)) * v->pitchOutputFactor;
+			else if (bend) ratio = v->pitchRatio;
+			if (bend)
+			{
+				const int at = (start + done + TSF_LANES_FX / 2) / TSF_LANES_FX;
+				ratio *= bend[at < TSF_CURVE_CHUNKS ? at : TSF_CURVE_CHUNKS - 1];
+			}
 			if ((filtered >= 0 && filtered != on) || !(ratio > 1e-6 && ratio <= maxRatio)) { v->ampenv = ampenv0; v->modenv = modenv0; v->modlfo = modlfo0; v->viblfo = viblfo0; return 0; }
 			filtered = on;
 			if (dynamicPitch) phase = TSF_INTERP(phase, (tsf_u64)(ratio * 4294967296.0), x + done, cnt);
@@ -2971,6 +3003,17 @@ static int tsf_lanes_add_until(tsf* f, struct tsf_lanes* B, struct tsf_voice* v,
 	}
 	if (filtered && !moving && v->lowpass.a0 < 0.0f) tsf_voice_lowpass_cutoff(&v->lowpass, v->lpFres, rate);
 	const TSF_BOOL inBus = (filtered && B->bank && !dynamicPitch && !f->floatSamples && !v->lowpass.isControlled && !scaleTo);
+	if (tsf_curveChannels >> (v->playingChannel & 15) & 1)
+	{
+		/* the voice's chunks need not be in step with the curve's: the entry nearest to where each starts */
+		const float* curve = tsf_curve[v->playingChannel & 15];
+		const int rows = steady && used, end = rows ? first + TSF_BUS_GAINS : c;
+		for (int i = first; i < end; i++)
+		{
+			const int from = (i == first ? start : start + head + (i - first - 1) * TSF_LANES_FX), at = (from + TSF_LANES_FX / 2) / TSF_LANES_FX;
+			*(rows ? &rowGain[i - first] : &B->gain[i][lane]) *= curve[at < TSF_CURVE_CHUNKS ? at : TSF_CURVE_CHUNKS - 1];
+		}
+	}
 	if (!steady && inBus)
 	{
 		used = c - first;

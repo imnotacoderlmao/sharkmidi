@@ -43,6 +43,7 @@ static int dirty, quit;
 static Note notes[MAX_NOTES];
 static int numNotes;
 static char *status, *block;
+static int blockLive; // see Console_BlockLive
 static Text printed;                // what scrolls by and is not written yet
 static const uint16_t* bar;
 static const uint8_t (*barColors)[3];
@@ -357,7 +358,8 @@ static void draw(Text* t)
     t->size = 0;
     if (forgetRows) { forgetRows = 0; rows = 0; }
     const int below = count_lines(status) + (bar != NULL);
-    if (block && count_lines(block) + ROOM + MAX(below, 3) > lines - 1)
+    const int high = block && count_lines(block) + ROOM + MAX(below, 3) > lines - 1;
+    if (high && !blockLive)
     {
         print_lines(block);
         free(block);
@@ -379,7 +381,12 @@ static void draw(Text* t)
         if (room < 0) break;
         first--;
     }
-    draw_lines(t, block, columns, &n);
+    int fits = lines - 1 - below; // of a live block, which stays even when it is too high
+    for (const char* p = block; p && (!blockLive || fits-- > 0);)
+    {
+        next_row(t, &n);
+        p = text_line(t, p, columns);
+    }
     for (int i = first; i < numNotes; i++)
     {
         const char* p = notes[i].text;
@@ -539,6 +546,7 @@ void Console_Block(const char* fmt, ...)
     {
         free(block);
         block = text;
+        blockLive = 0;
         wake();
     }
     else
@@ -547,6 +555,30 @@ void Console_Block(const char* fmt, ...)
         free(text);
     }
     pthread_mutex_unlock(&lock);
+}
+
+void Console_BlockLive(const char* fmt, ...)
+{
+    FORMAT(text);
+    if (!text) return;
+    pthread_mutex_lock(&lock);
+    if (live)
+    {
+        free(block);
+        block = text;
+        blockLive = 1;
+        wake();
+    }
+    else free(text);
+    pthread_mutex_unlock(&lock);
+}
+
+int Console_IsLive(void)
+{
+    pthread_mutex_lock(&lock);
+    const int is = live;
+    pthread_mutex_unlock(&lock);
+    return is;
 }
 
 void Console_Fatal(const char* fmt, ...)

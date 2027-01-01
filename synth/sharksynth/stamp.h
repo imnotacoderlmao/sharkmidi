@@ -24,6 +24,7 @@
 #endif
 
 #define STAMP_N 512
+#define STAMP_NEVER 0xFFFF
 #define STAMP_TIERS 3
 #define STAMP_TOP (16 * STAMP_N)
 #define STAMP_LEVELS 5         /* bin counts for sound that has faded by 0, 20, 40, 60, 80 dB */
@@ -41,9 +42,12 @@
 #endif
 #define STAMP_LEAST 16         /* ...but not below this many */
 #define STAMP_BUILDERS 3       /* threads that make stamps */
-#define STAMP_MAX_SEC 4.f      /* longer notes are left to voices */
-#define STAMP_MAX_RELEASE 4.f  /* and so are sounds that ring longer after it */
-#define STAMP_MB 256           /* memory for stamps and the notes on them; beyond, notes are left to voices. SHARKSYNTH_STAMP_MB sets another limit */
+#define STAMP_WARP_DELAY 128  /* samples a bent channel's stamps are late, to have room to move */
+#define STAMP_WARP_LEAK 8192.f /* samples the drift of the bending takes to die away; what stays bent for longer is in the stamps' pitch */
+#define STAMP_MAX_SEC 10.f     /* longer notes with a known end are left to voices. releases are planned in the wheel, so this stays below STAMP_WHEEL blocks */
+#define STAMP_OPEN_SEC 64.f    /* length of the stamps for notes whose end is not known yet; a note that outlasts it goes on as a voice */
+#define STAMP_MAX_RELEASE 16.f /* sounds that ring longer after their note are left to voices */
+#define STAMP_MB 1024          /* memory for stamps and the notes on them; beyond, notes are left to voices. SHARKSYNTH_STAMP_MB sets another limit, 0: none */
 #define STAMP_UNUSED_SEC 15    /* sounds not needed for this long are let go of */
 #define STAMP_QUIET 2e-3f      /* released notes end when they have faded this far below the loudest ones */
 #define STAMP_ENV_STEP TSF_RENDER_EFFECTSAMPLEBLOCK /* samples between changes of the volume, counted from the note's start: the same as in voices */
@@ -52,7 +56,11 @@
 #define STAMP_ROOMY 0.4f       /* up to this part of the memory limit; beyond, one stamp does for all note lengths, stamps are less precise and note lists stay small */
 #define STAMP_MIN_ATTACK 0.005f /* ...and in the attack of the filter's envelope */
 #define STAMP_HOLDS -1.f       /* StampSound.releaseSec: the release changes only the volume */
-#define STAMP_KINDS_PER_KEY 96
+#define STAMP_KINDS_PER_KEY 384
+#define STAMP_BUSES 17         /* 0: notes whose channel volume stays as it is, 1 + channel: those that follow it while they sound */
+#define STAMP_SPANS 64         /* stretches of time in which a channel's volume moves, known in advance */
+#define STAMP_SPAN_GAP 0.5     /* changes closer than this are one stretch */
+#define STAMP_PEDALS 256
 #define STAMP_LOOKAHEAD 9.0    /* seconds of MIDI events known in advance */
 #define STAMP_CHANGES 256
 #define STAMP_CUT_FADE 512     /* samples: how fast notes end that no voice takes over */
@@ -85,6 +93,7 @@ typedef struct StampSound {
     int key;
     const RegionInfo *region;
     double pitch;
+    uint64_t shape; /* the channel's filter, envelope and vibrato settings it is made with, see stampShape */
     float minSec, maxSec; /* lengths of the notes it is for */
     float releaseSec; /* the released sound is that of a note this long: exact for all lengths unless the release moves the filter, see stampReleaseGrid */
     atomic_int ready;
@@ -117,7 +126,7 @@ typedef struct { /* the notes that started in one slice of time */
 typedef struct StampKind {
     struct StampKind *next;
     StampSound *sound;
-    int pan, phase, live, sounding, lastUsed, numEvents;
+    int pan, phase, live, sounding, lastUsed, numEvents, bus;
     uint16_t sends;
     int parts; float gains[TSF_MIX_PARTS]; /* of the mix it goes to: 2 without sends */
     float loudest;
@@ -126,7 +135,7 @@ typedef struct StampKind {
 } StampKind;
 
 typedef struct { StampKind *kind; int offset, length /* 0: open */; float amp; uint8_t fraction; int open; } StampNote; /* starts `fraction` eighths of a sample after offset */
-typedef struct { int next, start, length; union { int impulse, done; }; float amp; uint8_t tier, edge, move /* 1: between the lists, 2: a correction without a release */, fraction; } StampEvent;
+typedef struct { int next, start, length; union { int impulse, done; }; float amp; uint16_t edge; uint8_t tier, move /* 1: between the lists, 2: a correction without a release */, fraction; } StampEvent;
 
 typedef struct { /* live input: a note that is held, once per region of its sound */
     StampKind *kind;
@@ -152,9 +161,14 @@ typedef struct {
     StampEnd *ends; int numEnds, capEnds;
 } StampKey;
 
-typedef struct { /* per thread */
-    float *ring[TSF_MIX_PARTS], *spec[STAMP_TIERS][TSF_MIX_PARTS][2] /* real and imaginary */, *re, *im, *fftIn;
+typedef struct { /* what a thread adds up for one bus */
+    float *ring[TSF_MIX_PARTS], *spec[STAMP_TIERS][TSF_MIX_PARTS][2] /* real and imaginary */;
     int top[STAMP_TIERS][TSF_MIX_PARTS]; /* bins in use */
+} StampBus;
+
+typedef struct { /* per thread */
+    StampBus *bus[STAMP_BUSES]; /* made when first used */
+    float *re, *im, *fftIn;
     float *fftWork;
     float *tmpRe, *tmpIm;
     uint16_t *freeSpec[STAMP_TIERS][STAMP_CLASSES + 1][STAMP_FREE];
@@ -168,7 +182,19 @@ static struct {
     atomic_int nextPhase;
     StampKey keys[128];
     StampWorker workers[MAXWORK + 1];
-    float *ring[STAMP_TIERS][TSF_MIX_PARTS];
+    float *ring[STAMP_BUSES][STAMP_TIERS][TSF_MIX_PARTS];
+    int buses[STAMP_BUSES], numBuses; /* those that exist */
+    float busGain[STAMP_BUSES];       /* as of the last block */
+    /* file playback: when channel volumes move and pedals are, from the events read ahead */
+    struct { double from, to; } spans[16][STAMP_SPANS]; int spanHead[16], spanCount[16];
+    struct { double sec; uint8_t down; } pedals[16][STAMP_PEDALS]; int pedalHead[16], pedalCount[16];
+    uint8_t pedalScan[16], pedalNow[16];
+    uint16_t automated;               /* live input: channels whose volume was heard moving */
+    /* aggressive_convolution: the channels that are bent on the output, the pitch their stamps are made at, and the delay line that bends */
+    uint16_t warp;
+    float centre[16], meanBend[16];
+    /* drift: how many samples the bent sound is ahead, for the block before's last STAMP_WARP_DELAY samples and then this block's */
+    struct { float line[TSF_MIX_PARTS][2 * STAMP_WARP_DELAY + STAMP_N]; float drift[STAMP_WARP_DELAY + STAMP_N]; } warps[16];
     float tail[TSF_MIX_PARTS][STAMP_N]; int tailLeft;
     StampFft fft[STAMP_TIERS];
     /* background thread */
@@ -195,9 +221,33 @@ static float *stampAlloc(size_t floats) {
 }
 
 /* Seconds a sound can still be heard after its release: a recording without a loop ends by itself, whatever its release time says */
-static float stampRingOut(const RegionInfo *region, int key, double pitch) {
+/* CC71 to CC78 except the vibrato's depth: what stamps are made with, a byte each */
+enum { SHAPE_CUTOFF, SHAPE_RESONANCE, SHAPE_ATTACK, SHAPE_DECAY, SHAPE_RELEASE, SHAPE_VIBRATO_RATE, SHAPE_VIBRATO_DELAY };
+static inline int shapeAt(uint64_t shape, int which) { return (int)(shape >> 8 * which & 255); }
+
+static uint64_t stampShape(const ChannelState *ch, const struct tsf_region *rg) {
+    int vibrato = rg->vibLfoToPitch != 0; /* without one its settings are no reason for another stamp */
+    return (uint64_t)ch->cutoff | (uint64_t)ch->resonance << 8 | (uint64_t)ch->attack << 16 | (uint64_t)ch->decay << 24 | (uint64_t)ch->release << 32 |
+           (uint64_t)(vibrato ? ch->vibratoRate : 64) << 40 | (uint64_t)(vibrato ? ch->vibratoDelay : 64) << 48;
+}
+
+/* A channel with nothing but these settings */
+static ChannelState stampShapeChannel(uint64_t shape) {
+    ChannelState ch;
+    memset(&ch, 0, sizeof ch);
+    ch.cutoff = (uint8_t)shapeAt(shape, SHAPE_CUTOFF);
+    ch.resonance = (uint8_t)shapeAt(shape, SHAPE_RESONANCE);
+    ch.attack = (uint8_t)shapeAt(shape, SHAPE_ATTACK);
+    ch.decay = (uint8_t)shapeAt(shape, SHAPE_DECAY);
+    ch.release = (uint8_t)shapeAt(shape, SHAPE_RELEASE);
+    ch.vibratoRate = (uint8_t)shapeAt(shape, SHAPE_VIBRATO_RATE);
+    ch.vibratoDelay = (uint8_t)shapeAt(shape, SHAPE_VIBRATO_DELAY);
+    return ch;
+}
+
+static float stampRingOut(const RegionInfo *region, int key, double pitch, int releaseSetting) {
     const struct tsf_region *rg = region->region;
-    float release = (50.f / TSF_ENVELOPE_DB) * (rg->ampenv.release <= 0 ? TSF_FASTRELEASETIME : rg->ampenv.release); /* down to -50 dB */
+    float release = (50.f / TSF_ENVELOPE_DB) * (rg->ampenv.release <= 0 ? TSF_FASTRELEASETIME : rg->ampenv.release) * envelopeTimes(releaseSetting); /* down to -50 dB */
     if (region->isLooped || release < 0.25f) return release;
     double cents = tsf_region_cents(rg, key) + pitch * 100.0;
     float length = (float)((rg->end - rg->offset) / (tsf_timecents2Secsd(cents) * region->pitchOutputFactor) / RATE);
@@ -219,7 +269,7 @@ static int stampMakePart(StampWorker *w, int tier, StampPart *part, const float 
     memset(re, 0, (n + 15) * sizeof(float));
     memset(im, 0, (n + 15) * sizeof(float));
     stampFftForward(&stamps.fft[tier], x, re, im, n, w->fftWork);
-    float *mag = w->ring[0];
+    float *mag = w->bus[0]->ring[0];
     for (int i = 0; i < n; i++) {
         mag[i] = re[i] * re[i] + im[i] * im[i];
         if (mag[i] > biggest) biggest = mag[i];
@@ -278,7 +328,7 @@ static void stampBuild(StampWorker *w, StampSound *s) {
     const struct tsf_region *orig = s->region->region;
     struct tsf_region rg = *orig;
     int held = (int)(s->maxSec * RATE) + STAMP_TOP + 64;
-    int total = ((held + (int)(stampRingOut(s->region, s->key, s->pitch) * RATE)) / STAMP_TOP + 1) * STAMP_TOP;
+    int total = ((held + (int)(stampRingOut(s->region, s->key, s->pitch, shapeAt(s->shape, SHAPE_RELEASE)) * RATE)) / STAMP_TOP + 1) * STAMP_TOP;
     float *wave = stampAlloc(total + STAMP_N), *env = stampAlloc(total), *x = stampAlloc(STAMP_TOP), *released = wave;
 
     /* The sound of a voice held forever, without its volume envelope */
@@ -303,6 +353,18 @@ static void stampBuild(StampWorker *w, StampSound *s) {
     tsf_voice_lfo_setup(&voice.modlfo, rg.delayModLFO, rg.freqModLFO, RATE);
     tsf_voice_lfo_setup(&voice.viblfo, rg.delayVibLFO, rg.freqVibLFO, RATE);
     voice.panFactorLeft = voice.panFactorRight = 1.f;
+    /* as voiceInitFromRegion does it. of the envelope's settings only the vibrato's are for this voice, the volume's come below */
+    const ChannelState shaped = stampShapeChannel(s->shape);
+    voice.vibToPitch = (float)rg.vibLfoToPitch;
+    if (channelShapes(&shaped)) {
+        ChannelState vibrato = shaped;
+        vibrato.attack = vibrato.decay = vibrato.release = 64;
+        channelShapeVoice(&voice, &vibrato, NULL);
+    }
+    if (shaped.cutoff != 64 || shaped.resonance != 64) {
+        VoiceTiming vt = { .baseFilterCutoff = s->region->baseFilterCutoff, .baseFilterQInv = s->region->baseFilterQInv };
+        applyChannelFilterToVoice(&voice, &vt, &shaped, 1);
+    }
     struct tsf_voice start = voice;
     stampRenderVoice(sf, &voice, wave, 0, total);
     if (s->releaseSec >= 0.f) { /* the same, but with its filter released at that time */
@@ -319,6 +381,11 @@ static void stampBuild(StampWorker *w, StampSound *s) {
     struct tsf_envelope params = orig->ampenv;
     only.region = (struct tsf_region *)orig;
     tsf_voice_envelope_setup(&only.ampenv, &params, s->key, TSF_TRUE, RATE);
+    if (channelShapes(&shaped)) {
+        ChannelState envelope = shaped;
+        envelope.vibratoRate = envelope.vibratoDelay = 64;
+        channelShapeVoice(&only, &envelope, NULL);
+    }
     for (int i = 0; i < total; i++) {
         env[i] = only.ampenv.level;
         if ((i + 1) % STAMP_ENV_STEP == 0) tsf_voice_envelope_process(&only.ampenv, STAMP_ENV_STEP, RATE);
@@ -404,17 +471,34 @@ static void stampInitTaps(void) {
     }
 }
 
+static StampBus *stampNewBus(void) {
+    StampBus *b = calloc(1, sizeof *b);
+    if (!b) abort();
+    for (int part = 0; part < TSF_MIX_PARTS; part++) b->ring[part] = stampAlloc(STAMP_RING);
+    for (int t = 0; t < STAMP_TIERS; t++) {
+        for (int e = 0; e < 2 * TSF_MIX_PARTS; e++) b->spec[t][e / 2][e % 2] = stampAlloc(stampSize[t] + 16);
+    }
+    return b;
+}
+
+/* On the audio thread while the workers wait */
+static void stampNeedBus(int bus) {
+    if (stamps.ring[bus][0][0]) return;
+    for (int i = 0; i <= audioEngine.numWorkers; i++) stamps.workers[i].bus[bus] = stampNewBus();
+    for (int t = 0; t < STAMP_TIERS; t++) {
+        for (int part = 0; part < TSF_MIX_PARTS; part++) stamps.ring[bus][t][part] = stampAlloc(STAMP_RING);
+    }
+    stamps.busGain[bus] = bus ? audioEngine.channels[bus - 1].gain : 1.f;
+    stamps.buses[stamps.numBuses++] = bus;
+}
+
 static void stampInitWorker(StampWorker *w) {
-    for (int part = 0; part < TSF_MIX_PARTS; part++) w->ring[part] = stampAlloc(STAMP_RING);
     w->re = stampAlloc(STAMP_TOP + 32);
     w->im = stampAlloc(STAMP_TOP + 32);
     w->tmpRe = stampAlloc(STAMP_TOP + 32);
     w->tmpIm = stampAlloc(STAMP_TOP + 32);
     w->fftIn = stampAlloc(2 * STAMP_TOP);
     w->fftWork = stampAlloc(4 * STAMP_TOP + 64);
-    for (int t = 0; t < STAMP_TIERS; t++) {
-        for (int e = 0; e < 2 * TSF_MIX_PARTS; e++) w->spec[t][e / 2][e % 2] = stampAlloc(stampSize[t] + 16);
-    }
 }
 
 static int stampBuilderThread(void *arg) {
@@ -451,21 +535,25 @@ static int stampBuilderThread(void *arg) {
 static void stampInit(void) {
     const char *env = SDL_getenv("SHARKSYNTH_STAMPS");
     if (env && !atoi(env)) stampsEnabled = 0;
+    env = SDL_getenv("SHARKSYNTH_AGGRESSIVE_CONVOLUTION");
+    if (env && !atoi(env)) aggressiveConvolution = 0;
+    env = SDL_getenv("SHARKSYNTH_LINEAR_COALESCE");
+    if (env && *env) linearCoalesce = atoi(env) != 0;
     env = SDL_getenv("SHARKSYNTH_STAMP_MB");
     stamps.maxBytes = (long long)(env ? atoi(env) : STAMP_MB) << 20;
     if (tsf_has_avx2 <= 0 || !__builtin_cpu_supports("f16c")) return;
     /* APlusMidiPlayer sets M_MMAP_THRESHOLD here. That counts for the whole process, and made loading midis 6% slower */
     stampInitTaps();
+    if (stamps.maxBytes <= 0) stamps.maxBytes = 1ll << 62;
     for (int i = 0; i <= audioEngine.numWorkers; i++) stampInitWorker(&stamps.workers[i]);
     for (int t = 0; t < STAMP_TIERS; t++) stampFftInit(&stamps.fft[t], 2 * stampSize[t], stampAlloc);
-    for (int t = 0; t < STAMP_TIERS; t++) {
-        for (int part = 0; part < TSF_MIX_PARTS; part++) stamps.ring[t][part] = stampAlloc(STAMP_RING);
-    }
+    stampNeedBus(0);
     stamps.lock = SDL_CreateMutex();
     stamps.wake = SDL_CreateCond();
     stamps.idle = SDL_CreateCond();
     for (int i = 0; i < STAMP_BUILDERS && i <= audioEngine.numWorkers / 2; i++) {
         stampInitWorker(&stamps.buildWorkers[i]);
+        stamps.buildWorkers[i].bus[0] = stampNewBus(); /* room for the magnitudes */
         stamps.builders[i] = SDL_CreateThread(stampBuilderThread, "stamps", &stamps.buildWorkers[i]);
         stamps.numBuilders += stamps.builders[i] != NULL;
         if (!stamps.builders[i]) break;
@@ -631,7 +719,7 @@ static inline float stampEnvAt(const StampSound *s, int t) {
 STAMP_AVX static void stampAddDirect(StampWorker *w, const StampKind *kind, int at, const short *restrict wave, float f, float gain, int n) {
     float now = gain * (1.f - f), before = gain * f;
     for (int part = 0; part < kind->parts; part += 2) {
-        float *restrict a = w->ring[part] + at, *restrict b = w->ring[part + 1] + at, gainA = kind->gains[part], gainB = kind->gains[part + 1];
+        float *restrict a = w->bus[kind->bus]->ring[part] + at, *restrict b = w->bus[kind->bus]->ring[part + 1] + at, gainA = kind->gains[part], gainB = kind->gains[part + 1];
         for (int i = 0; i < n; i++) {
             float x = wave[i] * now + wave[i - 1] * before;
             a[i] += x * gainA;
@@ -645,7 +733,7 @@ static void stampPlan(StampKey *k, StampKind *kind, int block, StampEvent e);
 /* The samples between a note's end and the slice edge where it changes lists, where its list plays the wrong stamp. Only those of the next blocks, the rest is
  * planned for later: many notes may end at once, and each has up to half a slice of them. e.done: samples done already, counted from the first one. */
 static void stampCorrect(StampWorker *w, StampKey *k, StampKind *kind, StampEvent e) {
-    int start = e.start, length = e.length, edge = e.edge == 255 ? stampHi[e.tier] : e.edge * stampSize[e.tier];
+    int start = e.start, length = e.length, edge = e.edge == STAMP_NEVER ? stampHi[e.tier] : e.edge * stampSize[e.tier];
     float amp = e.amp, endAmp = amp * stampEnvAt(kind->sound, length);
     const StampSound *s = kind->sound;
     int from = length < edge ? length : edge, to = length < edge ? edge : length;
@@ -735,15 +823,15 @@ static void stampRelease(StampWorker *w, StampKey *k, const StampEnd *end) {
         int shifted = o->start + (kind->phase % every) * STAMP_N, group = shifted / size, pos = shifted % size * 8 + o->fraction;
         int u = (stamps.block + kind->phase % every + every - 1) / every - group;
         if (u < stampFirst[t]) u = stampFirst[t];
-        if (u * size >= stampHi[t]) u = 255;
-        int edge = u == 255 ? stampHi[t] : u * size;
-        if (u < 255) {
+        if (u * size >= stampHi[t]) u = STAMP_NEVER;
+        int edge = u == STAMP_NEVER ? stampHi[t] : u * size;
+        if (u < STAMP_NEVER) {
             StampSlot *slot = stampSlotAt(kind, t, group);
             stampRemoveHeld(w, k, s, t, slot, pos, o->impulse[t], o->amp);
             if (!end->fade) stampAddReleased(k, s, t, slot, pos, endAmp * expf(s->fade * (length - edge)));
         }
         if (edge <= lo && length <= edge) continue; /* nothing of it yet */
-        StampEvent e = { .start = o->start, .length = length, .amp = o->amp, .tier = t, .fraction = o->fraction, .edge = u, .move = end->fade ? 2 : 0 };
+        StampEvent e = { .start = o->start, .length = length, .amp = o->amp, .tier = t, .fraction = o->fraction, .edge = (uint16_t)u, .move = end->fade ? 2 : 0 };
         if (length < edge && length < lo) e.done = lo - length;
         int when = (o->start + (length < edge ? length + e.done : edge)) / STAMP_N;
         if (when <= stamps.block) stampCorrect(w, k, kind, e); else stampPlan(k, kind, when, e);
@@ -769,31 +857,31 @@ static void stampStartNote(StampWorker *w, StampKey *k, StampKind *kind, int sta
         int group = shifted / size, pos = shifted % size * 8 + fraction, first = stampFirst[t], u = first, impulse = 0;
         StampSlot *slot = stampSlotAt(kind, t, group);
         if (length >= stampHi[t]) {
-            u = 255;
+            u = STAMP_NEVER;
         } else if (length > first * size) {
             int rest = length % size;
             u = length / size;
             if (rest > size / 2 || s->fade * rest > 2.f) u++;
-            if (u * size >= stampHi[t]) u = 255;
+            if (u * size >= stampHi[t]) u = STAMP_NEVER;
         }
         if (u > first) {
             if (s->heldBins[t]) impulse = stampAddImpulse(k, &slot->held, pos, amp);
             slot->held.count++;
         }
         if (length >= stampHi[t]) continue;
-        int edge = u == 255 ? stampHi[t] : u * size;
+        int edge = u == STAMP_NEVER ? stampHi[t] : u * size;
         if (length > stampLo[t] && length != edge) {
             int when = (start + (length < edge ? length : edge)) / STAMP_N;
             if (when <= stamps.block) {
-                stampCorrect(w, k, kind, (StampEvent){ .start = start, .length = length, .amp = amp, .tier = t, .fraction = (uint8_t)fraction, .edge = u });
+                stampCorrect(w, k, kind, (StampEvent){ .start = start, .length = length, .amp = amp, .tier = t, .fraction = (uint8_t)fraction, .edge = (uint16_t)u });
             } else {
-                stampPlan(k, kind, when, (StampEvent){ .start = start, .length = length, .amp = amp, .tier = t, .fraction = (uint8_t)fraction, .edge = u });
+                stampPlan(k, kind, when, (StampEvent){ .start = start, .length = length, .amp = amp, .tier = t, .fraction = (uint8_t)fraction, .edge = (uint16_t)u });
             }
         }
         if (u == first) {
             stampAddReleased(k, s, t, slot, pos, endAmp * expf(s->fade * (length - edge)));
-        } else if (u < 255) {
-            stampPlan(k, kind, (group + u) * stampEvery[t] - kind->phase % stampEvery[t], (StampEvent){ .start = start, .length = length, .amp = amp, .tier = t, .fraction = (uint8_t)fraction, .edge = u, .move = 1, .impulse = impulse });
+        } else if (u < STAMP_NEVER) {
+            stampPlan(k, kind, (group + u) * stampEvery[t] - kind->phase % stampEvery[t], (StampEvent){ .start = start, .length = length, .amp = amp, .tier = t, .fraction = (uint8_t)fraction, .edge = (uint16_t)u, .move = 1, .impulse = impulse });
         }
     }
 }
@@ -808,7 +896,7 @@ static void stampRunEvents(StampWorker *w, StampKey *k, StampKind *kind) {
         k->freeEvent = i;
         kind->numEvents--;
         i = e.next;
-        int t = e.tier, size = stampSize[t], edge = e.edge == 255 ? stampHi[t] : e.edge * size;
+        int t = e.tier, size = stampSize[t], edge = e.edge == STAMP_NEVER ? stampHi[t] : e.edge * size;
         if (e.move != 1) {
             stampCorrect(w, k, kind, e);
             continue;
@@ -909,8 +997,8 @@ static void stampRunSlices(StampWorker *w, StampKey *k, StampKind *kind) {
         }
         if (!top) continue;
         for (int part = 0; part < kind->parts; part++) {
-            float **spec = w->spec[t][part];
-            int *used = &w->top[t][part];
+            float **spec = w->bus[kind->bus]->spec[t][part];
+            int *used = &w->bus[kind->bus]->top[t][part];
             for (int e = 0; e < 2 && top > *used; e++) memset(spec[e] + *used, 0, (top - *used) * sizeof(float));
             if (top > *used) *used = top;
             stampAddScaled(spec[0], w->re, kind->gains[part], top);
@@ -952,26 +1040,29 @@ static void stampRenderKey(int workerId, int key) {
     }
 }
 
-/* One tier and part of the output: adds up the threads' spectra and turns them into sound */
+/* One bus, tier and part of the output: adds up the threads' spectra and turns them into sound */
 static int stampOutputJobs(int workerId, int workIdx) {
     int numDone = 0;
     uint64_t ticket;
     StampWorker *w = &stamps.workers[workerId];
     for (; workIdx >= 0; workIdx = claimWork(&ticket), numDone++) {
-        int t = STAMP_TIERS - 1 - workIdx / TSF_MIX_PARTS, part = workIdx % TSF_MIX_PARTS, size = stampSize[t], any = 0;
-        memset(w->re, 0, (size + 16) * sizeof(float));
-        memset(w->im, 0, (size + 16) * sizeof(float));
+        int job = workIdx % (TSF_MIX_PARTS * STAMP_TIERS), bus = stamps.buses[workIdx / (TSF_MIX_PARTS * STAMP_TIERS)];
+        int t = STAMP_TIERS - 1 - job / TSF_MIX_PARTS, part = job % TSF_MIX_PARTS, size = stampSize[t], any = 0;
         for (int i = 0; i <= audioEngine.numWorkers; i++) {
-            const StampWorker *from = &stamps.workers[i];
+            const StampBus *from = stamps.workers[i].bus[bus];
             int top = from->top[t][part];
             if (!top) continue;
-            any = 1;
+            if (!any) {
+                memset(w->re, 0, (size + 16) * sizeof(float));
+                memset(w->im, 0, (size + 16) * sizeof(float));
+                any = 1;
+            }
             stampAddScaled(w->re, from->spec[t][part][0], 1.f, top);
             stampAddScaled(w->im, from->spec[t][part][1], 1.f, top);
         }
         if (!any) continue;
         stampFftInverse(&stamps.fft[t], w->re, w->im, w->fftIn, w->fftWork);
-        float *ring = stamps.ring[t][part], norm = 1.f / (2 * size);
+        float *ring = stamps.ring[bus][t][part], norm = 1.f / (2 * size);
         int at = (stamps.block * STAMP_N) & (STAMP_RING - 1), n = STAMP_RING - at < 2 * size ? STAMP_RING - at : 2 * size;
         stampAddScaled(ring + at, w->fftIn, norm, n);
         stampAddScaled(ring, w->fftIn + n, norm, 2 * size - n);
@@ -1003,7 +1094,7 @@ static void stampFreeSound(StampSound *s) {
 /* Is there a longer version of the same sound by now? */
 static int stampSuperseded(const StampKey *k, const StampKind *kind) {
     for (const StampKind *other = k->kinds; other != kind; other = other->next) {
-        if (other->sound->region == kind->sound->region && other->sound->pitch == kind->sound->pitch && other->sound->releaseSec == kind->sound->releaseSec && other->pan == kind->pan && atomic_load(&other->sound->ready)) return 1;
+        if (other->bus == kind->bus && other->sound->region == kind->sound->region && other->sound->shape == kind->sound->shape && other->sound->pitch == kind->sound->pitch && other->sound->releaseSec == kind->sound->releaseSec && other->pan == kind->pan && atomic_load(&other->sound->ready)) return 1;
     }
     return 0;
 }
@@ -1063,12 +1154,15 @@ static void stampForgetNotes(void) {
         k->events = NULL;
         k->impulses = NULL;
     }
-    for (int i = 0; i <= audioEngine.numWorkers; i++) {
-        for (int part = 0; part < TSF_MIX_PARTS; part++) memset(stamps.workers[i].ring[part], 0, STAMP_RING * sizeof(float));
-        memset(stamps.workers[i].top, 0, sizeof stamps.workers[i].top);
-    }
-    for (int t = 0; t < STAMP_TIERS; t++) {
-        for (int part = 0; part < TSF_MIX_PARTS; part++) memset(stamps.ring[t][part], 0, STAMP_RING * sizeof(float));
+    for (int b = 0; b < stamps.numBuses; b++) {
+        int bus = stamps.buses[b];
+        for (int i = 0; i <= audioEngine.numWorkers; i++) {
+            for (int part = 0; part < TSF_MIX_PARTS; part++) memset(stamps.workers[i].bus[bus]->ring[part], 0, STAMP_RING * sizeof(float));
+            memset(stamps.workers[i].bus[bus]->top, 0, sizeof stamps.workers[i].bus[bus]->top);
+        }
+        for (int t = 0; t < STAMP_TIERS; t++) {
+            for (int part = 0; part < TSF_MIX_PARTS; part++) memset(stamps.ring[bus][t][part], 0, STAMP_RING * sizeof(float));
+        }
     }
     for (int i = 0; i <= audioEngine.numWorkers; i++) {
         StampWorker *w = &stamps.workers[i];
@@ -1116,6 +1210,7 @@ static void stampReset(void) {
     }
     atomic_store(&stamps.bytes, 0);
     stamps.stopping = stamps.tailLeft = stamps.scanning = 0;
+    stamps.automated = 0;
 }
 
 #ifdef SYNTH_LIVE
@@ -1131,11 +1226,15 @@ static void stampFree(void) {
         for (int i = 0; i <= audioEngine.numWorkers + STAMP_BUILDERS; i++) {
             StampWorker *w = i <= audioEngine.numWorkers ? &stamps.workers[i] : &stamps.buildWorkers[i - audioEngine.numWorkers - 1];
             if (!w->re) continue;
-            for (int part = 0; part < TSF_MIX_PARTS; part++) alignedFree(w->ring[part]);
-            for (int e = 0; e < STAMP_TIERS * 2 * TSF_MIX_PARTS; e++) alignedFree(w->spec[e / (2 * TSF_MIX_PARTS)][e / 2 % TSF_MIX_PARTS][e % 2]);
+            for (int b = 0; b < STAMP_BUSES; b++) {
+                if (!w->bus[b]) continue;
+                for (int part = 0; part < TSF_MIX_PARTS; part++) alignedFree(w->bus[b]->ring[part]);
+                for (int e = 0; e < STAMP_TIERS * 2 * TSF_MIX_PARTS; e++) alignedFree(w->bus[b]->spec[e / (2 * TSF_MIX_PARTS)][e / 2 % TSF_MIX_PARTS][e % 2]);
+                free(w->bus[b]);
+            }
             alignedFree(w->re); alignedFree(w->im); alignedFree(w->tmpRe); alignedFree(w->tmpIm); alignedFree(w->fftIn); alignedFree(w->fftWork);
         }
-        for (int e = 0; e < STAMP_TIERS * TSF_MIX_PARTS; e++) alignedFree(stamps.ring[e / TSF_MIX_PARTS][e % TSF_MIX_PARTS]);
+        for (int e = 0; e < STAMP_BUSES * STAMP_TIERS * TSF_MIX_PARTS; e++) alignedFree(stamps.ring[e / (STAMP_TIERS * TSF_MIX_PARTS)][e / TSF_MIX_PARTS % STAMP_TIERS][e % TSF_MIX_PARTS]);
         for (int t = 0; t < STAMP_TIERS; t++) stampFftFree(&stamps.fft[t]);
         free(stamps.lock);
         free(stamps.wake);
@@ -1159,6 +1258,10 @@ static int stampChangesSound(const MidiEvent *ev) {
     if (ev->type == MIDI_EV_PITCH) {
         int changed = stamps.pitch[ch] != (ev->value & 0x3FFF);
         stamps.pitch[ch] = ev->value & 0x3FFF;
+        if (atomic_load_explicit(&aggressiveConvolution, memory_order_relaxed)) {
+            jitterHear(ch, ev->value & 0x3FFF, ev->time.sec);
+            if (jitter.channels >> ch & 1) return 0; /* stamps can follow that */
+        }
         return changed;
     }
     if (ev->type == MIDI_EV_KEY_PRESSURE) return 1;
@@ -1171,7 +1274,7 @@ static int stampChangesSound(const MidiEvent *ev) {
     }
     if (ev->type != MIDI_EV_CC) return 0;
     switch (ev->cc) {
-    case 1: case 7: case 8: case 10: case 11: case 33: case 39: case 42: case 43: case 64: case 66: case 68: case 69: case 71: case 72: case 74: case 76: case 77: case 91: case 93: {
+    case 1: case 8: case 10: case 33: case 42: case 66: case 68: case 71: case 72: case 74: case 76: case 77: case 91: case 93: {
         int changed = stamps.cc[ch][ev->cc] != (ev->value & 127);
         stamps.cc[ch][ev->cc] = ev->value & 127;
         return changed;
@@ -1184,6 +1287,42 @@ static int stampChangesSound(const MidiEvent *ev) {
         return 1;
     }
     return 0;
+}
+
+/* A channel's volume moves at sec */
+static int stampAddSpan(int ch, double sec) {
+    int n = stamps.spanCount[ch];
+    if (n) {
+        int last = (stamps.spanHead[ch] + n - 1) % STAMP_SPANS;
+        if (sec - stamps.spans[ch][last].to < STAMP_SPAN_GAP || n == STAMP_SPANS) {
+            stamps.spans[ch][last].to = sec;
+            return 1;
+        }
+    }
+    int at = (stamps.spanHead[ch] + n) % STAMP_SPANS;
+    stamps.spans[ch][at].from = stamps.spans[ch][at].to = sec;
+    stamps.spanCount[ch]++;
+    return 1;
+}
+
+/* Whether the channel's volume moves before `until` */
+static int stampGainMoves(int ch, double until) {
+    return stamps.spanCount[ch] && stamps.spans[ch][stamps.spanHead[ch]].from < until;
+}
+
+/* When a note whose key is let go at `end` stops sounding, as far as the pedals go. HUGE_VAL: they are still down where the events end */
+static double stampPedalEnd(int ch, double end) {
+    int down = stamps.pedalNow[ch] != 0;
+    for (int i = 0; i < stamps.pedalCount[ch]; i++) {
+        int at = (stamps.pedalHead[ch] + i) % STAMP_PEDALS;
+        double sec = stamps.pedals[ch][at].sec;
+        if (sec > end) {
+            if (!down) return end;
+            if (!stamps.pedals[ch][at].down) return sec;
+        }
+        down = stamps.pedals[ch][at].down != 0;
+    }
+    return down ? HUGE_VAL : end;
 }
 
 /* Reads the MIDI events ahead of the song position and notes when each channel changes. On the audio thread, before the block's notes. */
@@ -1203,6 +1342,10 @@ static void stampScanEvents(double nowSec) {
             stamps.cc[ch][91] = c->reverb;
             stamps.cc[ch][93] = c->chorus;
             stamps.changeHead[ch] = stamps.changeCount[ch] = 0;
+            stamps.spanHead[ch] = stamps.spanCount[ch] = stamps.pedalHead[ch] = stamps.pedalCount[ch] = 0;
+            stamps.pedalScan[ch] = stamps.pedalNow[ch] = c->sustain;
+            stamps.cc[ch][39] = (uint8_t)(c->volume & 127);
+            stamps.cc[ch][43] = (uint8_t)(c->expression & 127);
         }
         stamps.scanning = 1;
     }
@@ -1210,6 +1353,15 @@ static void stampScanEvents(double nowSec) {
         while (stamps.changeCount[ch] && stamps.changes[ch][stamps.changeHead[ch]] < nowSec) {
             stamps.changeHead[ch] = (stamps.changeHead[ch] + 1) % STAMP_CHANGES;
             stamps.changeCount[ch]--;
+        }
+        while (stamps.spanCount[ch] && stamps.spans[ch][stamps.spanHead[ch]].to < nowSec) {
+            stamps.spanHead[ch] = (stamps.spanHead[ch] + 1) % STAMP_SPANS;
+            stamps.spanCount[ch]--;
+        }
+        while (stamps.pedalCount[ch] && stamps.pedals[ch][stamps.pedalHead[ch]].sec < nowSec) {
+            stamps.pedalNow[ch] = stamps.pedals[ch][stamps.pedalHead[ch]].down;
+            stamps.pedalHead[ch] = (stamps.pedalHead[ch] + 1) % STAMP_PEDALS;
+            stamps.pedalCount[ch]--;
         }
     }
     const Song *song = audioEngine.song;
@@ -1223,6 +1375,22 @@ static void stampScanEvents(double nowSec) {
         int ch = stamps.event.channel & 15;
         if (stamps.changeCount[ch] == STAMP_CHANGES) return; /* goes on when some have passed */
         double sec = stamps.event.time.sec;
+        const MidiEvent *ev = &stamps.event;
+        if (ev->type == MIDI_EV_CC && (ev->cc == 64 || ev->cc == 69)) {
+            if (stamps.pedalCount[ch] == STAMP_PEDALS) return; /* goes on when some have passed */
+            int bit = ev->cc == 64 ? 1 : 2;
+            uint8_t down = (uint8_t)(ev->value >= 64 ? stamps.pedalScan[ch] | bit : stamps.pedalScan[ch] & ~bit);
+            if (down != stamps.pedalScan[ch]) {
+                int at = (stamps.pedalHead[ch] + stamps.pedalCount[ch]++) % STAMP_PEDALS;
+                stamps.pedals[ch][at].sec = sec;
+                stamps.pedals[ch][at].down = stamps.pedalScan[ch] = down;
+            }
+        } else if (ev->type == MIDI_EV_CC && (ev->cc == 7 || ev->cc == 11 || ev->cc == 39 || ev->cc == 43)) {
+            if (stamps.cc[ch][ev->cc] != (ev->value & 127) && sec >= nowSec) stampAddSpan(ch, sec);
+            stamps.cc[ch][ev->cc] = ev->value & 127;
+        } else if (ev->type == MIDI_EV_CC && ev->cc == 121) {
+            stamps.pedalScan[ch] = 0;
+        }
         int changes = sec >= nowSec ? stampChangesSound(&stamps.event) : (stampChangesSound(&stamps.event), 0);
         for (int c = 0; c < 16 && changes; c++) {
             if ((c == ch || changes == 2) && stamps.changeCount[c] < STAMP_CHANGES) {
@@ -1253,9 +1421,9 @@ static float stampReleaseLength(const struct tsf_region *rg, float sec, float *r
     return opened + roundf((sec - opened) / grid) * grid;
 }
 
-static StampSound *stampRequest(StampKey *k, int key, const RegionInfo *region, double pitch, float sec, float releaseSec, float reach) {
+static StampSound *stampRequest(StampKey *k, int key, const RegionInfo *region, uint64_t shape, double pitch, float sec, float releaseSec, float reach) {
     for (StampSound *s = k->sounds; s; s = s->next) {
-        if (s->region == region && s->pitch == pitch && s->releaseSec == releaseSec && s->maxSec >= sec) return s;
+        if (s->region == region && s->shape == shape && s->pitch == pitch && s->releaseSec == releaseSec && s->maxSec >= sec) return s;
     }
     if (atomic_load(&stamps.bytes) + atomic_load(&stamps.listBytes) > stamps.maxBytes * 3 / 4) return NULL; /* the rest is for notes */
     const struct tsf_region *rg = region->region;
@@ -1267,11 +1435,13 @@ static StampSound *stampRequest(StampKey *k, int key, const RegionInfo *region, 
     s->key = key;
     s->region = region;
     s->pitch = pitch;
+    s->shape = shape;
     s->precise = stamps.roomy;
     s->maxSec = maxSec;
     s->minSec = releaseSec >= 0.f ? releaseSec - reach - 0.001f : 0.f;
     s->releaseSec = releaseSec;
-    s->releaseSamples = (int)((rg->ampenv.release <= 0 ? TSF_FASTRELEASETIME : rg->ampenv.release) * RATE);
+    s->releaseSamples = (int)((rg->ampenv.release <= 0 ? TSF_FASTRELEASETIME : rg->ampenv.release) * envelopeTimes(shapeAt(shape, SHAPE_RELEASE)) * RATE);
+    if (s->releaseSamples < 1) s->releaseSamples = 1;
     s->fade = TSF_ENVELOPE_NEPERS / s->releaseSamples;
     SDL_LockMutex(stamps.lock);
     int queued = stamps.numQueued < 4096;
@@ -1287,23 +1457,25 @@ static StampSound *stampRequest(StampKey *k, int key, const RegionInfo *region, 
     return s;
 }
 
-static StampKind *stampKindFor(StampKey *k, int key, const RegionInfo *region, const ChannelState *ch, float sec, float releaseSec, float reach, int request) {
-    float pan = region->pan + ch->panOffset, pitch = channelPitch(ch, key);
+static StampKind *stampKindFor(StampKey *k, int key, const RegionInfo *region, const ChannelState *ch, int bus, float pitch, float sec, float releaseSec, float reach, int request) {
+    float pan = region->pan + ch->panOffset;
     int panKey = (int)lrintf((pan < -0.5f ? -0.5f : pan > 0.5f ? 0.5f : pan) * 16384.f);
     uint16_t sends = channelSends(ch, region->region, key);
+    uint64_t shape = stampShape(ch, region->region);
     StampKind *found = NULL;
     for (StampKind *kind = k->kinds; kind; kind = kind->next) {
         const StampSound *s = kind->sound;
-        if (s->region != region || kind->pan != panKey || kind->sends != sends || s->pitch != pitch || s->releaseSec != releaseSec || s->maxSec < sec) continue;
+        if (s->region != region || s->shape != shape || kind->bus != bus || kind->pan != panKey || kind->sends != sends || s->pitch != pitch || s->releaseSec != releaseSec || s->maxSec < sec) continue;
         if (atomic_load(&kind->sound->ready)) return kind; /* the longest one, they are added in front */
         if (!found) found = kind;
     }
     if (found) return found;
     if (!request || k->numKinds >= STAMP_KINDS_PER_KEY) return NULL;
-    StampSound *s = stampRequest(k, key, region, pitch, sec, releaseSec, reach);
+    StampSound *s = stampRequest(k, key, region, shape, pitch, sec, releaseSec, reach);
     StampKind *kind = s ? calloc(1, sizeof *kind) : NULL;
     if (!kind) return NULL;
     kind->sound = s;
+    kind->bus = bus;
     kind->pan = panKey;
     kind->sends = sends;
     kind->parts = sends ? TSF_MIX_PARTS : 2;
@@ -1392,9 +1564,10 @@ static void stampEndOldest(StampKey *k, int channelIdx, int at, int fade) {
     k->numOpen--;
 }
 
+/* Whether nothing of the channel's state is in the way. The pedal is only in the way of notes without a known end */
 static int stampFollows(const ChannelState *ch) {
-    return !(ch->sustain || ch->sostenuto || ch->modWheel || ch->pressure || ch->keyPressure || ch->cutoff != 64 || ch->resonance != 64 || ch->balance != 8192 ||
-             ch->vibratoDepth != 64 || ch->legato || ch->params[CP_MONO] || channelShapes(ch));
+    return !(ch->sostenuto || ch->modWheel || ch->pressure || ch->keyPressure || ch->balance != 8192 ||
+             ch->vibratoDepth != 64 || ch->legato || ch->params[CP_MONO]);
 }
 
 /* Takes the note if stamps can and should play it. Runs on the thread that handles the key. */
@@ -1402,51 +1575,78 @@ static int stampTakeNote(int key, int channelIdx, int velocity, float noteGain, 
     if (!stamps.frames || stamps.full) return 0;
     const ChannelState *ch = &audioEngine.channels[channelIdx];
     double speed = audioEngine.blockSpeed, startSec = audioEngine.blockStartPos + delaySamples * speed / RATE;
-    float sec = (float)((end.sec - startSec) / speed);
-    float gain = noteGain * ch->gain;
     const uint32_t *held = audioEngine.song->held;
-    int open = held && end.sec >= NOTE_OPEN_SEC;
-    if ((!open && sec > STAMP_MAX_SEC) || advanceSamples > 1.5 || !stampFollows(ch)) return 0;
+    int open = end.sec >= NOTE_OPEN_SEC;
+    double endSec = end.sec;
+    int warp = stamps.warp >> channelIdx & 1;
+    if (advanceSamples > 1.5 || !stampFollows(ch) || (!warp && (tsf_bendChannels >> channelIdx & 1))) return 0;
+    if (held) {
+        if (ch->sustain) return 0;
+    } else if (open) { /* its end comes later: the pedal must stay up for as far as is known */
+        if (stamps.pedalNow[channelIdx] || stamps.pedalCount[channelIdx]) return 0;
+    } else {
+        endSec = stampPedalEnd(channelIdx, endSec);
+        if (endSec == HUGE_VAL) return 0;
+    }
+    float sec = (float)((endSec - startSec) / speed);
+    if (!open && sec > STAMP_MAX_SEC) return 0;
     if (audioEngine.glideCents[key] != 0.f || channelDrum(ch, key)) return 0;
     float pitch = channelPitch(ch, key);
-    if (ch->gain <= 1e-6f) return 0; /* a stamp would stay silent when the channel is turned up */
+    if (warp) pitch += stamps.centre[channelIdx] - ch->pitchSemis; /* made at the middle of the jitter */
+    /* does the volume move while it sounds? then it is made without the channel's, which is put on the output */
+    int bus = 0;
+    if (held) bus = stamps.automated >> channelIdx & 1 ? 1 + channelIdx : 0;
+    else if (open ? stamps.spanCount[channelIdx] > 0 : stampGainMoves(channelIdx, endSec + STAMP_MAX_RELEASE * speed)) bus = 1 + channelIdx;
+    if (warp) bus = 1 + channelIdx;
+    if (bus && !stamps.ring[bus][0][0]) return 0; /* made at the next block, see stampBeginBlock */
+    float level = bus ? 1.f : channelGainAt(channelIdx, delaySamples);
+    float gain = noteGain * level;
+    if (!bus && level <= 1e-6f) return 0; /* a stamp would stay silent when the channel is turned up */
     if (sec < 1.f / RATE) sec = 1.f / RATE;
     int length = open ? 0 : (int)(sec * RATE + 0.5f);
     float usual = stampUsualSec[key][channelIdx];
-    if (held) sec = open ? (usual > 0.f ? fminf(2.f * usual, STAMP_MAX_SEC) : 1.f) : sec; /* a note that gets longer than its stamp goes on as a voice */
+    if (held) sec = open ? (usual > 0.f ? fminf(2.f * usual, STAMP_OPEN_SEC) : 1.f) : sec; /* a note that gets longer than its stamp goes on as a voice */
+    else if (open) sec = STAMP_OPEN_SEC;
 
     float release = 0.f;
     for (int i = 0; i < need; i++) {
-        float ring = stampRingOut(match[i], key, pitch);
+        float ring = stampRingOut(match[i], key, pitch, ch->release);
         if (match[i]->region->loop_mode == TSF_LOOPMODE_SUSTAIN || match[i]->region->group || ring > STAMP_MAX_RELEASE) return 0;
         if (ring > release) release = ring;
     }
-    float reach = 0.f, releaseSec = stamps.roomy && !held ? stampReleaseLength(match[0]->region, sec, &reach) : STAMP_HOLDS;
+    float reach = 0.f, releaseSec = stamps.roomy && !held && !open ? stampReleaseLength(match[0]->region, sec, &reach) : STAMP_HOLDS;
     StampKey *k = &stamps.keys[key];
     if (held) atomic_store_explicit(&stamps.playedAt[channelIdx], audioEngine.sampleClock, memory_order_relaxed);
     uint32_t alike = (uint32_t)match[0]->regionIndex * 31u + (uint32_t)match[0]->presetIndex * 1009u + (uint32_t)(int)(pitch * 64.f) * 7919u + (uint32_t)(int)(ch->panOffset * 128.f) * 263u + channelSends(ch, match[0]->region, key) * 97u;
+    alike += (uint32_t)bus * 31337u;
+    uint64_t shape = stampShape(ch, match[0]->region);
+    alike += (uint32_t)((shape * 0x9E3779B97F4A7C15ull) >> 32);
     alike += releaseSec >= 0.f ? 3u + (uint32_t)(releaseSec * 1000.f) : (uint32_t)((sec > 0.25f) + (sec > 1.f)); /* ... and the lengths that share one */
     float share = stampShare(key, alike);
     int crowd = stampCrowd(), sounding = audioEngine.keyRings[key].count + (k->sounding + k->numNotes) / need;
     if (2 * sounding < crowd) return 0;
     float pile = share * sounding;
 
-    double until = end.sec + release * speed;
-    if (held) {
+    double until = endSec + release * speed;
+    if (!held && open) {
+        if (stamps.scannedSec < startSec + STAMP_LOOKAHEAD * 0.5 || stamps.changeCount[channelIdx]) return 0;
+    } else if (held) {
         /* what has been released can't follow a change, so a channel that was heard changing is left alone for as long as its notes last */
-        if (usual > 0.75f * STAMP_MAX_SEC || (stamps.changedAt[channelIdx] && audioEngine.sampleClock - stamps.changedAt[channelIdx] < (long long)((usual + release) * RATE))) return 0;
+        if (usual > 0.75f * STAMP_OPEN_SEC || (stamps.changedAt[channelIdx] && audioEngine.sampleClock - stamps.changedAt[channelIdx] < (long long)((usual + release) * RATE))) return 0;
     } else if (stamps.scannedSec < until || (stamps.changeCount[channelIdx] && stamps.changes[channelIdx][stamps.changeHead[channelIdx]] < until)) return 0;
 
     StampKind *kinds[MAXR];
     int ready = 1;
     for (int i = 0; i < need; i++) {
-        if (i) releaseSec = stamps.roomy && !held ? stampReleaseLength(match[i]->region, sec, &reach) : STAMP_HOLDS;
-        kinds[i] = stampKindFor(k, key, match[i], ch, sec, releaseSec, reach, pile >= crowd / 6.f); /* made in advance */
+        if (i) releaseSec = stamps.roomy && !held && !open ? stampReleaseLength(match[i]->region, sec, &reach) : STAMP_HOLDS;
+        kinds[i] = stampKindFor(k, key, match[i], ch, bus, pitch, sec, releaseSec, reach, pile >= crowd / 6.f); /* made in advance */
         if (!kinds[i] || !atomic_load(&kinds[i]->sound->ready) || pile < crowd / (kinds[i]->live ? 6.f : 3.f)) ready = 0;
     }
     if (!ready || sounding < crowd) return 0;
     int eighths = delaySamples * 8 - (int)(advanceSamples * 8.0 + 0.5); /* voices start on the next sample, but that far into the sound */
+    if (warp) eighths += (int)lrintf(8.f * stamps.warps[channelIdx].drift[STAMP_WARP_DELAY + delaySamples]); /* where the bending will find it */
     if (eighths < 0) eighths = 0;
+    if (eighths > STAMP_N * 8 - 1) eighths = STAMP_N * 8 - 1;
     atomic_store(&stamps.active, 1);
     for (int i = 0; i < need; i++) {
         StampKind *kind = kinds[i];
@@ -1485,15 +1685,58 @@ static void stampChannelChanged(int ch) {
     if (heard) stamps.changedAt[ch] = now ? now : 1;
 }
 
+/* A bent channel's drift over this block, before its notes: they are placed by it */
+static void stampBendAhead(int ch) {
+    const float base = powf(2.f, (audioEngine.channels[ch].pitchSemis - stamps.centre[ch]) / 12.f), most = STAMP_WARP_DELAY - 3;
+    float *curve = stamps.warps[ch].drift;
+    memmove(curve, curve + STAMP_N, STAMP_WARP_DELAY * sizeof(float));
+    float drift = curve[STAMP_WARP_DELAY - 1];
+    for (int i = 0; i < STAMP_N; i++) {
+        float ratio = tsf_bendChannels >> ch & 1 ? base * tsf_bend[ch][i / TSF_RENDER_EFFECTSAMPLEBLOCK] : base;
+        drift += ratio - 1.f - drift / STAMP_WARP_LEAK;
+        drift = drift < -most ? -most : drift > most ? most : drift;
+        curve[STAMP_WARP_DELAY + i] = drift;
+    }
+}
+
+/* Bends what a channel's stamps put out, as its pitch wheel does: played back from a delay line at a moving speed, STAMP_WARP_DELAY samples late. All
+ * its notes move alike, as their voices would. */
+static void stampBendOutput(int ch, float own[TSF_MIX_PARTS][STAMP_N]) {
+    int at[STAMP_N];
+    float t[STAMP_N];
+    for (int i = 0; i < STAMP_N; i++) {
+        float from = STAMP_WARP_DELAY + i + stamps.warps[ch].drift[i]; /* in the line, whose first 2 delays are the past */
+        at[i] = (int)from;
+        t[i] = from - at[i];
+    }
+    for (int part = 0; part < TSF_MIX_PARTS; part++) {
+        float *line = stamps.warps[ch].line[part];
+        memcpy(line + 2 * STAMP_WARP_DELAY, own[part], sizeof own[part]);
+        for (int i = 0; i < STAMP_N; i++) {
+            const float *s = line + at[i];
+            float x = t[i], a = s[-1], b = s[0], c = s[1], d = s[2];
+            own[part][i] = b + 0.5f * x * (c - a + x * (2.f * a - 5.f * b + 4.f * c - d + x * (3.f * (b - c) + d - a)));
+        }
+        memmove(line, line + STAMP_N, 2 * STAMP_WARP_DELAY * sizeof(float));
+    }
+}
+
 /* Before the notes of a block: may stamps take some? */
 static void stampBeginBlock(int frames) {
     if (audioEngine.song->held) {
         int silenced = 0, muted = 0, ringing = 0;
         for (int ch = 0; ch < 16; ch++) {
             const ChannelState *c = &audioEngine.channels[ch];
-            if (audioEngine.dirtyChannelMask >> ch & 1 || !stampFollows(c)) stampChannelChanged(ch);
+            long long last = atomic_load_explicit(&stamps.playedAt[ch], memory_order_relaxed);
+            if (c->dirtyGain && last && audioEngine.sampleClock - last < RATE) {
+                stamps.automated |= 1u << ch; /* later notes follow it, those from before go on as voices */
+            }
+            int bent = c->dirtyPitch && !(stamps.warp >> ch & 1);
+            int gainOnly = (c->dirtyGain || c->dirtyPitch) && !c->dirtyPan && !c->dirtySends && !bent && !c->dirtyFilter && !c->dirtyVibrato && !c->dirtyRelease &&
+                           !c->dirtySustain && !c->dirtySostenuto && !c->allNotesOff && !c->allSoundOff;
+            if ((audioEngine.dirtyChannelMask >> ch & 1 && !gainOnly) || !stampFollows(c) || c->sustain) stampChannelChanged(ch);
             silenced += c->allSoundOff != 0;
-            int quiet = c->allSoundOff || c->gain <= 1e-6f;
+            int quiet = c->allSoundOff || (c->gain <= 1e-6f && !(stamps.automated >> ch & 1));
             muted |= quiet && audioEngine.dirtyChannelMask >> ch & 1;
             long long played = atomic_load_explicit(&stamps.playedAt[ch], memory_order_relaxed);
             ringing += !quiet && played && audioEngine.sampleClock - played < (long long)((STAMP_MAX_SEC + STAMP_MAX_RELEASE) * RATE);
@@ -1509,9 +1752,35 @@ static void stampBeginBlock(int frames) {
     stamps.roomy = used < stamps.maxBytes * STAMP_ROOMY;
     if (stamps.frames && !audioEngine.song->held) {
         stampScanEvents(audioEngine.blockStartPos);
+        for (int ch = 0; ch < 16; ch++) {
+            if (stamps.spanCount[ch]) stampNeedBus(1 + ch);
+        }
+    } else if (stamps.frames) {
+        for (int ch = 0; ch < 16; ch++) {
+            if (stamps.automated >> ch & 1) stampNeedBus(1 + ch);
+        }
+        stamps.scanning = 0;
     } else {
         stamps.scanning = 0;
     }
+    unsigned warp = stamps.frames && atomic_load_explicit(&aggressiveConvolution, memory_order_relaxed) ? jitter.channels : 0;
+    for (int ch = 0; ch < 16; ch++) {
+        if (!(warp >> ch & 1)) continue;
+        stampNeedBus(1 + ch);
+        float semis = audioEngine.channels[ch].pitchSemis;
+        if (tsf_bendChannels >> ch & 1) {
+            float moved = 0.f;
+            for (int k = 0; k < STAMP_N / TSF_RENDER_EFFECTSAMPLEBLOCK; k++) moved += log2f(tsf_bend[ch][k]);
+            semis += 12.f * moved / (STAMP_N / TSF_RENDER_EFFECTSAMPLEBLOCK);
+        }
+        int fresh = !(stamps.warp >> ch & 1);
+        stamps.meanBend[ch] = fresh ? semis : stamps.meanBend[ch] + 0.05f * (semis - stamps.meanBend[ch]);
+        /* in quarter tones, so that a few stamps do, and not back and forth between two of them */
+        if (fresh || fabsf(stamps.meanBend[ch] - stamps.centre[ch]) > 0.4f) stamps.centre[ch] = roundf(2.f * stamps.meanBend[ch]) * 0.5f;
+        if (fresh) memset(&stamps.warps[ch], 0, sizeof stamps.warps[ch]);
+        stampBendAhead(ch);
+    }
+    stamps.warp = (uint16_t)warp;
 }
 
 static int stampSounding(void) {
@@ -1523,7 +1792,8 @@ static int stampSounding(void) {
 /* After the keys: the stamps' output of this block */
 static void stampFinishBlock(float *out, int frames) {
     if (stamps.active) {
-        publishWork(WORK_STAMP, TSF_MIX_PARTS * STAMP_TIERS, TSF_MIX_PARTS * STAMP_TIERS - 1);
+        int jobs = TSF_MIX_PARTS * STAMP_TIERS * stamps.numBuses;
+        publishWork(WORK_STAMP, jobs, jobs - 1);
         uint64_t ticket;
         int numDone = stampOutputJobs(0, claimWork(&ticket));
         if (!reportWork(ticket, numDone)) {
@@ -1531,18 +1801,40 @@ static void stampFinishBlock(float *out, int frames) {
         }
         float mix[TSF_MIX_PARTS][STAMP_N] = { { 0 } };
         int at = (stamps.block * STAMP_N) & (STAMP_RING - 1), live = 0;
-        for (int i = 0; i <= audioEngine.numWorkers; i++) {
-            StampWorker *w = &stamps.workers[i];
-            for (int part = 0; part < TSF_MIX_PARTS; part++) {
-                stampAddScaled(mix[part], w->ring[part] + at, 1.f, STAMP_N);
-                memset(w->ring[part] + at, 0, STAMP_N * sizeof(float));
+        for (int b = 0; b < stamps.numBuses; b++) {
+            int bus = stamps.buses[b];
+            float own[TSF_MIX_PARTS][STAMP_N], (*to)[STAMP_N] = mix;
+            if (bus) {
+                memset(own, 0, sizeof own);
+                to = own;
             }
-            memset(w->top, 0, sizeof w->top);
-        }
-        for (int t = 0; t < STAMP_TIERS; t++) {
-            for (int part = 0; part < TSF_MIX_PARTS; part++) {
-                stampAddScaled(mix[part], stamps.ring[t][part] + at, 1.f, STAMP_N);
-                memset(stamps.ring[t][part] + at, 0, STAMP_N * sizeof(float));
+            for (int i = 0; i <= audioEngine.numWorkers; i++) {
+                StampBus *w = stamps.workers[i].bus[bus];
+                for (int part = 0; part < TSF_MIX_PARTS; part++) {
+                    stampAddScaled(to[part], w->ring[part] + at, 1.f, STAMP_N);
+                    memset(w->ring[part] + at, 0, STAMP_N * sizeof(float));
+                }
+                memset(w->top, 0, sizeof w->top);
+            }
+            for (int t = 0; t < STAMP_TIERS; t++) {
+                for (int part = 0; part < TSF_MIX_PARTS; part++) {
+                    stampAddScaled(to[part], stamps.ring[bus][t][part] + at, 1.f, STAMP_N);
+                    memset(stamps.ring[bus][t][part] + at, 0, STAMP_N * sizeof(float));
+                }
+            }
+            if (bus) { /* the channel's volume as it is now, for all of it */
+                float gains[STAMP_N], from = stamps.busGain[bus]; /* goes to each new value over 32 samples */
+                for (int i = 0; i < STAMP_N; i += 32) {
+                    float to = channelGainAt(bus - 1, i);
+                    for (int k = 0; k < 32; k++) gains[i + k] = from + (to - from) * (k + 1) / 32.f;
+                    from = to;
+                }
+                for (int part = 0; part < TSF_MIX_PARTS; part++) {
+                    for (int i = 0; i < STAMP_N; i++) own[part][i] *= gains[i];
+                }
+                stamps.busGain[bus] = from;
+                if (stamps.warp >> (bus - 1) & 1) stampBendOutput(bus - 1, own);
+                for (int part = 0; part < TSF_MIX_PARTS; part++) stampAddScaled(mix[part], own[part], 1.f, STAMP_N);
             }
         }
         for (int key = 0; key < 128; key++) live |= stamps.keys[key].live;

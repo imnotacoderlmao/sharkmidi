@@ -11,6 +11,8 @@ static struct
     int numFonts;
     int layers, effects;
     int stamps, adaptive;           // see stamp.h and spikes.h
+    int aggressiveConvolution;      // see stamp.h
+    int linearCoalesce;             // see audio_midi.h
     int governor;                   // see layersForLoad
     int limit;                      // see limit.h and feed.h. sharkmidi's, the library gets what is sent to it
     int buffer;                     // milliseconds, 0: not set
@@ -46,6 +48,12 @@ static const struct { const char *name, *text; } settingLines[] =
     { "stamps",
       "# piles of notes on a key are played as one sound instead of voice by voice, so that none are cut off. 1 or 0\n"
       "#stamps = 1\n" },
+    { "aggressive_convolution",
+      "# notes of channels whose pitch wheel jitters are played as one sound too, which is then bent as a whole. close to the real thing, not exact. true or false\n"
+      "#aggressive_convolution = true\n" },
+    { "linear_coalesce",
+      "# notes of a key that start at the same instant are as loud as if each had a voice of its own. much louder in dense parts, the limiter works harder. true or false\n"
+      "#linear_coalesce = false\n" },
     { "adaptive",
       "# single frequencies that get far too loud (notes repeated hundreds of times a second) are turned down by themselves, not the whole mix with them. 1 or 0\n"
       "#adaptive = 0\n" },
@@ -138,6 +146,8 @@ static int read_settings(const char* path, unsigned* missing, int* openEnd)
         else if (!strcmp(name, "effects")) settings.effects = atoi(value) != 0;
         else if (!strcmp(name, "stamps")) settings.stamps = atoi(value) != 0;
         else if (!strcmp(name, "adaptive")) settings.adaptive = atoi(value) != 0;
+        else if (!strcmp(name, "aggressive_convolution")) settings.aggressiveConvolution = !strcmp(value, "true") || atoi(value) != 0;
+        else if (!strcmp(name, "linear_coalesce")) settings.linearCoalesce = !strcmp(value, "true") || atoi(value) != 0;
         else if (!strcmp(name, "governor")) settings.governor = atoi(value) != 0;
         else if (!strcmp(name, "limit")) settings.limit = atoi(value);
         else if (!strcmp(name, "volume")) settings.volume = (float)atof(value);
@@ -188,6 +198,8 @@ static int settings_load(char* path, size_t size, int* usual)
     settings.effects = 1;
     settings.stamps = 1;
     settings.adaptive = 0;
+    settings.aggressiveConvolution = 1;
+    settings.linearCoalesce = 0;
     settings.governor = 0;
     settings.limit = 2;
     settings.volume = 1.f;
@@ -218,6 +230,8 @@ static int settings_load(char* path, size_t size, int* usual)
 static void settings_switches(void) // the ones that can change while it plays
 {
     atomic_store(&stampsEnabled, settings.stamps);
+    atomic_store(&aggressiveConvolution, settings.aggressiveConvolution);
+    atomic_store(&linearCoalesce, settings.linearCoalesce);
     atomic_store(&spikesEnabled, settings.adaptive);
     atomic_store(&governorEnabled, settings.governor);
 }

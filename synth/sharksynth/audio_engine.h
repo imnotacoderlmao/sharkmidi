@@ -39,6 +39,7 @@ static void seekAudioTo(int64_t tick, double sec, unsigned epoch) {
     audioEngine.pos = sec;
     audioEngine.epoch = epoch;
     stampStop();
+    memset(&jitter, 0, sizeof jitter);
     resetAllChannels(SYSTEM_ANY);
     audioEngine.masterNow[0] = -1.f;
     memset(audioEngine.lastKey, 0, sizeof audioEngine.lastKey);

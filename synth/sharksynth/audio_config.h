@@ -87,6 +87,7 @@ typedef struct {
 /* Voice coalescing, stealing, and crossfade settings */
 #define GMAX 16.f /* max gain a merged stack may add (+24 dB) */
 #define GMAX2 (GMAX * GMAX)
+#define GMAX_LINEAR 256.f /* the same with linear_coalesce (+48 dB): that many notes at once add up in full */
 
 #define SHARKSYNTH_RELEASE_DB_THRESH -80.0 /* released voices end at this gain ... */
 #define RELEASE_DB_MANY -60.0f /* ... at this one from DENSE_FROM voices on ... */

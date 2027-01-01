@@ -83,7 +83,7 @@ typedef struct
     TimeSigEvent_arr timesigs;
     BendEvent_arr bends;
     SysExEvent_arr sysexs;
-    int64_t toldBytes, toldNotes;    // what read_progress knows of already
+    int64_t toldBytes, toldNotes, toldEvents, toldEv, toldGroups; // what read_progress knows of already
     uint8_t status;                  // of the last event
 } TrackScan;
 #define SCAN_PAD 16 // spare bytes after ev, the copy reads past the end
@@ -524,7 +524,7 @@ static void __attribute__((noinline)) scan_reserve(TrackScan* ts, int64_t pos, i
 // but not more often than a screen can show it
 #define PROGRESS_BYTES (1 << 20)
 #define PROGRESS_SEC (1.0 / 60)
-static int64_t readBytes, readNotes;
+static int64_t readBytes, readNotes, readEvents, readEv, readGroups, readTick, readTempos, readSysex; // readEv: bytes the events take in memory
 static int32_t readTracks;
 static double progressTime; // of the last one, under the lock
 static pthread_mutex_t progressLock = PTHREAD_MUTEX_INITIALIZER;
@@ -556,13 +556,27 @@ static void print_progress(void) // with the lock, so that it never goes back
 }
 
 // bytes and notes: of the track, up to now. it starts at `start` in the file. status: of its last event
-static void __attribute__((noinline)) read_progress(TrackScan* ts, uint32_t track, int64_t start, uint32_t status, int64_t bytes, int64_t notes, int done)
+typedef struct { int64_t events, ev, groups, tick; } Seen; // of the track, up to now
+
+static void __attribute__((noinline)) read_progress(TrackScan* ts, uint32_t track, int64_t start, uint32_t status, int64_t bytes, int64_t notes, Seen seen, int done)
 {
     const int64_t more = bytes - ts->toldBytes;
     if (more < PROGRESS_BYTES && !done) return;
     bar_add(start + ts->toldBytes, start + bytes, (int)((trackcolors ? (track & 15) << 4 : 0) | (status & 15)));
     __atomic_fetch_add(&readNotes, notes - ts->toldNotes, __ATOMIC_RELAXED);
     __atomic_fetch_add(&readTracks, done, __ATOMIC_RELAXED);
+    __atomic_fetch_add(&readEvents, seen.events - ts->toldEvents, __ATOMIC_RELAXED);
+    __atomic_fetch_add(&readEv, seen.ev - ts->toldEv, __ATOMIC_RELAXED);
+    __atomic_fetch_add(&readGroups, seen.groups - ts->toldGroups, __ATOMIC_RELAXED);
+    ts->toldEvents = seen.events;
+    ts->toldEv = seen.ev;
+    ts->toldGroups = seen.groups;
+    for (int64_t was = __atomic_load_n(&readTick, __ATOMIC_RELAXED); seen.tick > was && !__atomic_compare_exchange_n(&readTick, &was, seen.tick, 1, __ATOMIC_RELAXED, __ATOMIC_RELAXED);) {}
+    if (done)
+    {
+        __atomic_fetch_add(&readTempos, ts->tempos.count, __ATOMIC_RELAXED);
+        __atomic_fetch_add(&readSysex, ts->sysexs.count, __ATOMIC_RELAXED);
+    }
     const int64_t before = __atomic_fetch_add(&readBytes, more, __ATOMIC_RELAXED);
     ts->toldBytes = bytes;
     ts->toldNotes = notes;
@@ -624,7 +638,7 @@ static NOIPA void ScanTrack(const uint8_t* p, const uint8_t* trackEnd, TrackScan
         {
             segEnd = trackEnd - p > SCAN_SEG ? p + SCAN_SEG : trackEnd;
             io_want(thread, p - filePtr, segEnd - filePtr);
-            read_progress(ts, trk, trackStart - filePtr, prevEvent, p - trackStart, notes, 0);
+            read_progress(ts, trk, trackStart - filePtr, prevEvent, p - trackStart, notes, (Seen){events, pos, count, abs}, 0);
             ts->groupBytes = n;
             scan_reserve(ts, pos, segEnd - p);
             out = ts->ev;
@@ -778,9 +792,7 @@ static NOIPA void ScanTrack(const uint8_t* p, const uint8_t* trackEnd, TrackScan
 
 static double counttime = 0.0;
 static double mergetime = 0.0;
-static void printparsestatistics(void)
-{
-    char parsestatistics[] =
+static const char statisticsText[] =
     "=============== PARSE STATISTICS ===============\n"
     "   MIDI Name:              %s\n"
     "   Filesize:               %s Bytes\n"
@@ -796,12 +808,73 @@ static void printparsestatistics(void)
     "       Time Signature(s):  %s\n"
     "       SysEx Events:       %s\n"
     "   Memory Usage:\n"
-    "       Timing:             %s Bytes (%.2f bytes/entry)\n"
+    "       Timing:             %s\n"
     "       Events:             %s Bytes (%.2f bytes/event)\n"
-    "       Track Index (RLE):  %s Bytes (%s groups)\n"
+    "       Track Index (RLE):  %s (%s groups)\n"
     "       Total:              %s Bytes\n"
     "===============================================\n";
 
+// ---- the statistics while loading --------------------------------------------------------------------------------------
+// drawn over and over by a thread of its own, from what the ones that load have told so far. "..." is what is not known yet
+enum { LOADING_READ, LOADING_MERGE, LOADING_REST };
+static struct
+{
+    pthread_t thread;
+    int running, quit, stage; // the stage is set after what it makes known
+    double readStart, mergeStart;
+    const char* name;
+} loading;
+
+static void print_loading(void)
+{
+    const int stage = __atomic_load_n(&loading.stage, __ATOMIC_ACQUIRE);
+    const double now = get_time();
+    const double readSec = stage == LOADING_READ ? now - loading.readStart : counttime;
+    const double mergeSec = stage == LOADING_READ ? 0.0 : stage == LOADING_MERGE ? now - loading.mergeStart : mergetime;
+    const int64_t notes = __atomic_load_n(&readNotes, __ATOMIC_RELAXED), events = __atomic_load_n(&readEvents, __ATOMIC_RELAXED);
+    const int64_t ev = __atomic_load_n(&readEv, __ATOMIC_RELAXED), groups = __atomic_load_n(&readGroups, __ATOMIC_RELAXED);
+    Console_BlockLive(statisticsText, loading.name, AddCommas((int64_t)fileLen),
+        readSec, AddCommas(readSec > 0.0 ? (int64_t)(notes / readSec) : 0),
+        mergeSec, stage == LOADING_REST && mergeSec > 0.0 ? AddCommas((int64_t)(notes / mergeSec)) : "...",
+        AddCommas(ppq), AddCommas(__atomic_load_n(&readTick, __ATOMIC_RELAXED)), "...",
+        AddCommas(__atomic_load_n(&readTracks, __ATOMIC_RELAXED)), AddCommas(events), AddCommas(notes),
+        AddCommas(__atomic_load_n(&readTempos, __ATOMIC_RELAXED)), "...", AddCommas(__atomic_load_n(&readSysex, __ATOMIC_RELAXED)),
+        "...", AddCommas(ev), (double)ev / (double)(events ? events : 1), "...", AddCommas(groups), "...");
+}
+
+static void* loading_thread(void* arg)
+{
+    (void)arg;
+    for (int i = 0; !__atomic_load_n(&loading.quit, __ATOMIC_ACQUIRE); i++)
+    {
+        if (i % 6 == 0) print_loading(); // 30 times a second or so, and it ends at once when the loading does
+        usleep(5000);
+    }
+    return NULL;
+}
+
+static void loading_show(const char* path)
+{
+    const char* name = path;
+    for (const char* p = path; *p; p++)
+        if (*p == '/' || *p == '\\') name = p + 1;
+    loading.name = name;
+    loading.quit = 0;
+    loading.stage = LOADING_READ;
+    loading.readStart = get_time();
+    loading.running = Console_IsLive() && pthread_create(&loading.thread, NULL, loading_thread, NULL) == 0;
+}
+
+static void loading_show_end(void)
+{
+    if (!loading.running) return;
+    __atomic_store_n(&loading.quit, 1, __ATOMIC_RELEASE);
+    pthread_join(loading.thread, NULL);
+    loading.running = 0;
+}
+
+static void printparsestatistics(void)
+{
     char sigs[128];
     size_t sn = 0;
     int shown = 0;
@@ -822,12 +895,15 @@ static void printparsestatistics(void)
         snprintf(sigs, sizeof(sigs), "4/4");
 
     uint64_t trackRLEBytes = trackGroups.data ? (uint64_t)trackGroups.bytes + (uint64_t)((trackGroups.count + TG_ANCHOR - 1) / TG_ANCHOR) * sizeof(TrackAnchor) : 0;
-    Console_Block(parsestatistics, filename, 
+    char timing[96], index[48];
+    snprintf(timing, sizeof(timing), "%s Bytes (%.2f bytes/entry)", AddCommas((uint64_t)Timing_Bytes()), (double)Timing_Bytes() / (double)activetickcount);
+    snprintf(index, sizeof(index), "%s Bytes", AddCommas(trackRLEBytes));
+    Console_Block(statisticsText, filename,
         AddCommas(fileLen), counttime, AddCommas((totalnotes / counttime)), mergetime, AddCommas((totalnotes / mergetime)),
         AddCommas(ppq), AddCommas(maxTick), AddCommas(activetickcount), AddCommas(trackAmount),
         AddCommas(eventcount), AddCommas(totalnotes), AddCommas(temposInFile), sigs, AddCommas(sysexCount - 1),
-        AddCommas((uint64_t)Timing_Bytes()), ((double)Timing_Bytes() / (double)activetickcount), AddCommas(bytecount), (double)bytecount / (double)(eventcount ? eventcount : 1),
-        AddCommas(trackRLEBytes), AddCommas(trackGroups.count),
+        timing, AddCommas(bytecount), (double)bytecount / (double)(eventcount ? eventcount : 1),
+        index, AddCommas(trackGroups.count),
         AddCommas((uint64_t)Timing_Bytes() + bytecount + trackRLEBytes));
 }
 
@@ -1479,7 +1555,7 @@ static void read_tracks(void* ctx, int thread, int threads)
         if (i < 0) break;
         TrackScan* ts = &w->scans[i];
         ScanTrack(filePtr + track.start, filePtr + track.start + track.length, ts, (uint32_t)i, thread);
-        read_progress(ts, (uint32_t)i, track.start - 8, ts->status, (int64_t)track.length + 8, ts->notes, 1); // 8: its header
+        read_progress(ts, (uint32_t)i, track.start - 8, ts->status, (int64_t)track.length + 8, ts->notes, (Seen){ts->events, ts->bytes, ts->groupCount, ts->endtick}, 1); // 8: its header
         pthread_mutex_lock(&sums);
         eventcount += ts->events;
         bytecount += ts->bytes;
@@ -1513,10 +1589,12 @@ int LoadMIDI(const char* filepath)
     ReadWork work = {.scans = scans, .moretracks = 1};
     readBytes = (int64_t)filePos; // the header of the file
     readNotes = readTracks = 0;
+    readEvents = readEv = readGroups = readTick = readTempos = readSysex = 0;
     progressTime = 0.0;
     new_palette();
     memset(barPieces, 0, sizeof(barPieces));
     Console_Bar(barPieces, BAR_PIECES, trackPalette);
+    loading_show(filepath);
     parallel_run(io_threads, read_tracks, &work);
     print_progress(); // all of it
     free(io_pos);
@@ -1526,6 +1604,8 @@ int LoadMIDI(const char* filepath)
     double end = get_time();
     counttime = end - start;
     playednotes = totalnotes;
+    // exact now, whatever the threads had told of
+    __atomic_store_n(&readNotes, (int64_t)totalnotes, __ATOMIC_RELAXED);
 
     // the meta events in the order of the tracks
     for (int32_t i = 0; i < trackAmount; i++)
@@ -1562,10 +1642,13 @@ int LoadMIDI(const char* filepath)
     loading_says("merging the tracks");
     keepIndex = trackcolors;
     start = get_time();
+    loading.mergeStart = start;
+    __atomic_store_n(&loading.stage, LOADING_MERGE, __ATOMIC_RELEASE);
     merge_tracks(scans, trackAmount);
     Tables_Share();
     free(scans);
     mergetime = get_time() - start;
+    __atomic_store_n(&loading.stage, LOADING_REST, __ATOMIC_RELEASE);
 #ifdef ZSTD_EVENTS
     Events_End();
 #endif
@@ -1592,6 +1675,7 @@ int LoadMIDI(const char* filepath)
     filename = owned_filename;
     Console_Bar(NULL, 0, NULL);
     Console_Status("%s", "");
+    loading_show_end();
     printparsestatistics();
     return midiloaded;
 }

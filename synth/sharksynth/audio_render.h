@@ -43,8 +43,8 @@ static void applyKickToVoice(struct tsf_voice *voice, VoiceTiming *vt, float kic
         return;
     }
     float newScale = sqrtf(prevScale * prevScale + (kickAmp * kickAmp) / (envLevel * envLevel));
-    if (newScale > GMAX) {
-        newScale = GMAX;
+    if (newScale > mergeCap()) {
+        newScale = mergeCap();
     }
     if (newScale <= prevScale) {
         return;
@@ -56,17 +56,72 @@ static void applyKickToVoice(struct tsf_voice *voice, VoiceTiming *vt, float kic
     vt->scale = newScale;
 }
 
+/* tsf_voice_render_mono for samples from `start` of the block on, adding to mono, with the channel's pitch bends where they are in the block */
+static void renderVoiceBent(tsf *sf, struct tsf_voice *voice, float *mono, int start, int length) {
+    int channelIdx = voice->playingChannel & 15;
+    if (!(tsf_bendChannels >> channelIdx & 1)) {
+        tsf_voice_render_mono(sf, voice, mono, length);
+        return;
+    }
+    const float *bend = tsf_bend[channelIdx];
+    const double ratio = voice->pitchRatio, timecents = voice->pitchInputTimecents;
+    for (int i = 0; i < length && voice->playingPreset != -1;) {
+        int at = start + i, chunk = (at + TSF_RENDER_EFFECTSAMPLEBLOCK / 2) / TSF_RENDER_EFFECTSAMPLEBLOCK;
+        chunk = chunk < TSF_CURVE_CHUNKS ? chunk : TSF_CURVE_CHUNKS - 1;
+        /* up to where the pitch changes: halfway through a chunk, see above */
+        int end = i + TSF_RENDER_EFFECTSAMPLEBLOCK - (at + TSF_RENDER_EFFECTSAMPLEBLOCK / 2) % TSF_RENDER_EFFECTSAMPLEBLOCK;
+        while (end < length && bend[(start + end + TSF_RENDER_EFFECTSAMPLEBLOCK / 2) / TSF_RENDER_EFFECTSAMPLEBLOCK < TSF_CURVE_CHUNKS - 1 ? (start + end + TSF_RENDER_EFFECTSAMPLEBLOCK / 2) / TSF_RENDER_EFFECTSAMPLEBLOCK : TSF_CURVE_CHUNKS - 1] == bend[chunk]) {
+            end += TSF_RENDER_EFFECTSAMPLEBLOCK;
+        }
+        end = end < length ? end : length;
+        voice->pitchRatio = ratio * bend[chunk];
+        voice->pitchInputTimecents = timecents + 1200.0 * log2(bend[chunk]); /* for voices whose pitch is modulated as well */
+        tsf_voice_render_mono(sf, voice, mono + i, end - i);
+        i = end;
+    }
+    voice->pitchRatio = ratio;
+    voice->pitchInputTimecents = timecents;
+}
+
+/* What the channel's volume does within the block, for samples from `start` of it on */
+static void applyGainCurve(float *samples, int channelIdx, int start, int length) {
+    const float *curve = tsf_curve[channelIdx];
+    for (int i = 0; i < length;) {
+        int chunk = (start + i) / TSF_RENDER_EFFECTSAMPLEBLOCK;
+        int end = (chunk + 1) * TSF_RENDER_EFFECTSAMPLEBLOCK - start;
+        float gain = curve[chunk < TSF_CURVE_CHUNKS ? chunk : TSF_CURVE_CHUNKS - 1];
+        for (end = end < length ? end : length; i < end; i++) {
+            samples[i] *= gain;
+        }
+    }
+}
+
 static void renderVoiceSpan(struct tsf_voice *voice, float *mono, float *out,
                             int start, int length, int useStereo) {
+    int channelIdx = voice->playingChannel & 15;
+    int curved = tsf_curveChannels >> channelIdx & 1;
+    if (curved && !useStereo) {
+        float temp[BLOCK];
+        memset(temp, 0, (size_t)length * sizeof(float));
+        renderVoiceBent(audioEngine.soundFont, voice, temp, start, length);
+        applyGainCurve(temp, channelIdx, start, length);
+        for (int i = 0; i < length; i++) {
+            mono[start + i] += temp[i];
+        }
+        return;
+    }
     if (!useStereo) {
-        tsf_voice_render_mono(audioEngine.soundFont, voice, mono + start, length);
+        renderVoiceBent(audioEngine.soundFont, voice, mono + start, start, length);
         return;
     }
     float temp[BLOCK];
     while (length > 0) {
         int chunk = length > BLOCK ? BLOCK : length;
         memset(temp, 0, (size_t)chunk * sizeof(float));
-        tsf_voice_render_mono(audioEngine.soundFont, voice, temp, chunk);
+        renderVoiceBent(audioEngine.soundFont, voice, temp, start, chunk);
+        if (curved) {
+            applyGainCurve(temp, channelIdx, start, chunk);
+        }
         mixMono(temp, out + start, chunk, voiceMixOf(voice));
         start += chunk;
         length -= chunk;
@@ -88,7 +143,10 @@ static void applyVoiceRetrig(int workerId, int key, struct tsf_voice *voice, Voi
             struct tsf_voice oldVoice = *voice;
             float temp[TAIL_MAX];
             memset(temp, 0, (size_t)fade * sizeof(float));
-            tsf_voice_render_mono(audioEngine.soundFont, &oldVoice, temp, fade);
+            renderVoiceBent(audioEngine.soundFont, &oldVoice, temp, curOffset, fade);
+            if (tsf_curveChannels >> (oldVoice.playingChannel & 15) & 1) {
+                applyGainCurve(temp, oldVoice.playingChannel & 15, curOffset, fade);
+            }
             float inv = 1.0f / (float)(fade + 1);
             for (int i = 0; i < fade; i++) {
                 temp[i] *= 1.0f - (float)(i + 1) * inv;
@@ -484,7 +542,8 @@ TSF_AVX2_FN static int renderSteadyVoices(int key, struct tsf_lanes *lanes, cons
         int vi = first + activeList[j];
         if (audioEngine.voiceLoop[vi].group < 0) { /* otherwise its group is rendered instead */
             struct tsf_voice *voice = &audioEngine.soundFont->voices[vi];
-            if (!voiceIsUneventful(&audioEngine.voiceTiming[vi]) || voice->playingPreset == -1 || voice->vibToPitch != 0.f) {
+            if (!voiceIsUneventful(&audioEngine.voiceTiming[vi]) || voice->playingPreset == -1 || voice->vibToPitch != 0.f ||
+                (tsf_bendChannels >> (voice->playingChannel & 15) & 1)) {
                 rest[numRest++] = activeList[j];
             } else {
                 pending[numPending] = activeList[j];
@@ -845,6 +904,12 @@ static void renderAudioBlock(float *outStereo, int frames) {
         }
         advanceSongBlock(frames);
     } else {
+        tsf_bendChannels = 0;
+        for (int c = 0; c < 16; c++) { /* no events: what still sounds stays where the last block ended */
+            for (int k = 0; k + 1 < TSF_CURVE_CHUNKS && tsf_curveChannels >> c & 1; k++) {
+                tsf_curve[c][k] = tsf_curve[c][TSF_CURVE_CHUNKS - 1];
+            }
+        }
         memset(audioEngine.numKicks, 0, sizeof audioEngine.numKicks);
         memset(audioEngine.numRetrigs, 0, sizeof audioEngine.numRetrigs);
         memset(audioEngine.numExciterHits, 0, sizeof audioEngine.numExciterHits);
