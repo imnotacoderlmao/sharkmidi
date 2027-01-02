@@ -221,7 +221,11 @@ static void key_callback(GLFWwindow* w, int key, int scancode, int action, int m
         }
         if (key == GLFW_KEY_L)
             Sound_ToggleLimit();
-        if (key == GLFW_KEY_Q)
+        if (key == GLFW_KEY_Q && (mods & GLFW_MOD_CONTROL))
+        {
+            if (Synth_Active()) Console_NoteAs("velocity", "full velocity %s", Synth_ToggleFullVelocity() ? "on" : "off");
+        }
+        else if (key == GLFW_KEY_Q)
         {
             Synth_ReadConfig();
             if (Synth_Active()) Synth_Reset();

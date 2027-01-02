@@ -695,7 +695,7 @@ static __attribute__((noinline)) void feed_notes_all(FeedPass from, const FeedPa
                 do p++; while (!(*p & 0x80));
                 continue;
             }
-            const uint32_t base = (st & 15) << 7, what = NOTE_META(third, st & 15);
+            const uint32_t base = (st & 15) << 7, what = NOTE_META(synthFullVelocity ? 127 : third, st & 15);
             do feed_note(base | *p++, what, &w); while (!(*p & 0x80));
         }
     }
@@ -736,7 +736,7 @@ static __attribute__((noinline)) void feed_notes_limited(FeedPass from, const Fe
                 do p++; while (!(*p & 0x80));
                 continue;
             }
-            const uint32_t velocity = s < 0xA0 ? *p++ : 127, ch = s & 15, base = ch << 7, drums = (uint32_t)(ch == 9) << 7;
+            const uint32_t written = s < 0xA0 ? *p++ : 127, velocity = synthFullVelocity ? 127 : written, ch = s & 15, base = ch << 7, drums = (uint32_t)(ch == 9) << 7;
             const float power = feedPower[velocity];
             do {
                 const uint32_t key = *p++, ck = base | key, k = drums | key;

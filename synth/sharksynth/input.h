@@ -27,6 +27,7 @@ typedef struct { float at; uint32_t meta; } Note;
 
 #define NOTE_META(velocity, channel) ((uint32_t)(velocity) << 14 | (uint32_t)(channel) << 21)
 #define NOTE_ALIKE (0x7FFu << 14)   // the velocity and the channel
+static int synthFullVelocity; // every note is played as if its velocity was 127
 #define NOTE_ONE (1u << 25)
 static inline int noteVelocity(const Note* note) { return (int)((note->meta >> 14) & 127u); }
 static inline int noteChannel(const Note* note) { return (int)((note->meta >> 21) & 15u); }

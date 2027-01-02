@@ -127,6 +127,7 @@ int Synth_RemoveFont(void)
 }
 
 int Synth_Fonts(void) { return numFonts; }
+int Synth_ToggleFullVelocity(void) { return synthFullVelocity = !synthFullVelocity; }
 
 // returns whether the fonts in there are other ones than before
 static int read_config(void) // with fontLock

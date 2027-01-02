@@ -538,6 +538,17 @@ static void bar_add(int64_t from, int64_t to, int color)
         __atomic_store_n(&barPieces[i], (uint16_t)(color + 1), __ATOMIC_RELAXED);
 }
 
+// while merging it is drawn over with what goes where in eventArr. returns the offset at which the next piece starts
+static int64_t __attribute__((noinline)) bar_place(int64_t off, int64_t size, int color)
+{
+    const int64_t total = (int64_t)bytecount;
+    int64_t i = off * BAR_PIECES / total;
+    do __atomic_store_n(&barPieces[i], (uint16_t)(color + 1), __ATOMIC_RELAXED);
+    while (++i < BAR_PIECES && i * total < (off + size) * BAR_PIECES);
+    return (i * total + BAR_PIECES - 1) / BAR_PIECES;
+}
+static int64_t mergedNotes; // for the notes/s while merging
+
 static void new_palette(void)
 {
     for (int i = 0; i < 256; i++)
@@ -832,10 +843,11 @@ static void print_loading(void)
     const double readSec = stage == LOADING_READ ? now - loading.readStart : counttime;
     const double mergeSec = stage == LOADING_READ ? 0.0 : stage == LOADING_MERGE ? now - loading.mergeStart : mergetime;
     const int64_t notes = __atomic_load_n(&readNotes, __ATOMIC_RELAXED), events = __atomic_load_n(&readEvents, __ATOMIC_RELAXED);
+    const int64_t placed = stage == LOADING_MERGE ? __atomic_load_n(&mergedNotes, __ATOMIC_RELAXED) : notes; // what Merge: has done
     const int64_t ev = __atomic_load_n(&readEv, __ATOMIC_RELAXED), groups = __atomic_load_n(&readGroups, __ATOMIC_RELAXED);
     Console_BlockLive(statisticsText, loading.name, AddCommas((int64_t)fileLen),
         readSec, AddCommas(readSec > 0.0 ? (int64_t)(notes / readSec) : 0),
-        mergeSec, stage == LOADING_REST && mergeSec > 0.0 ? AddCommas((int64_t)(notes / mergeSec)) : "...",
+        mergeSec, mergeSec > 0.0 ? AddCommas((int64_t)(placed / mergeSec)) : "...",
         AddCommas(ppq), AddCommas(__atomic_load_n(&readTick, __ATOMIC_RELAXED)), "...",
         AddCommas(__atomic_load_n(&readTracks, __ATOMIC_RELAXED)), AddCommas(events), AddCommas(notes),
         AddCommas(__atomic_load_n(&readTempos, __ATOMIC_RELAXED)), "...", AddCommas(__atomic_load_n(&readSysex, __ATOMIC_RELAXED)),
@@ -935,6 +947,8 @@ static inline int64_t tp_next(TrackPos* at, uint32_t* size)
     return at->tick;
 }
 
+typedef struct { uint16_t track, size; } Group; // a group of a track, as the merge of a chunk orders them
+
 // what a chunk writes. the stream and the index have positions in the chunk's own buffers until all are done
 typedef struct
 {
@@ -946,6 +960,7 @@ typedef struct
     int64_t group, off, end;         // the next group, where it goes in eventArr, and the end of the chunk there
     uint32_t track;                  // of the group before
     int64_t counted;                 // the note ons before this are in noteAnchor
+    int64_t paint;                   // the bar is drawn again by the group that reaches this offset
     uint8_t* ev;                     // where the events go, by their place in the stream: eventArr, or the buffer of the writer when they are compressed
     #ifdef ZSTD_EVENTS
     EvWriter* writer;
@@ -968,7 +983,12 @@ static MergeOut out_start(int64_t idx, int64_t group, int64_t off, int64_t end)
 // adds the note ons of the groups since the last call to the ones of their tick block, while they are still in the cache
 static void __attribute__((noinline)) out_count(MergeOut* m)
 {
-    if (m->off > m->counted) noteAnchor[m->idx >> NOTE_ANCHOR_SHIFT] += (uint64_t)Notes_Count(m->ev + m->counted, m->ev + m->off);
+    if (m->off > m->counted)
+    {
+        const uint64_t n = (uint64_t)Notes_Count(m->ev + m->counted, m->ev + m->off);
+        noteAnchor[m->idx >> NOTE_ANCHOR_SHIFT] += n;
+        __atomic_fetch_add(&mergedNotes, (int64_t)n, __ATOMIC_RELAXED);
+    }
     m->counted = m->off;
 }
 
@@ -1021,6 +1041,7 @@ static inline __attribute__((always_inline)) void out_tick(MergeOut* m, int64_t 
 
 static inline __attribute__((always_inline)) void out_group(MergeOut* m, uint32_t track, uint32_t size, const uint8_t* events)
 {
+    if (UNLIKELY(m->off + size > m->paint)) m->paint = bar_place(m->off, size, (int)((keepIndex ? (track & 15) << 4 : 0) | (events[0] & 15)));
     if (keepIndex)
     {
         if (UNLIKELY(m->indexCap - m->indexN < PAIR_MAX)) out_grow(&m->index, &m->indexCap);
@@ -1040,6 +1061,55 @@ static inline __attribute__((always_inline)) void out_group(MergeOut* m, uint32_
     #ifdef ZSTD_EVENTS
     if (UNLIKELY(m->off >= m->evEnd)) out_flush(m);
     #endif
+}
+
+// out_group for all groups of one tick. every byte written may alias *m and events[], so what changes per group is kept in locals,
+// or it would be loaded and stored again for each one
+static inline __attribute__((always_inline)) void out_groups(MergeOut* m, const Group* g, const Group* gEnd, const uint8_t** events)
+{
+    const int index = keepIndex;
+    if (index)
+        while (UNLIKELY(m->indexCap - m->indexN < (gEnd - g) * PAIR_MAX)) out_grow(&m->index, &m->indexCap);
+    uint8_t* ev = m->ev;
+    uint8_t* ix = index ? m->index + m->indexN : NULL;
+    int64_t off = m->off, group = m->group, paint = m->paint;
+    uint32_t last = m->track;
+    for (; g < gEnd; g++, group++)
+    {
+        const uint32_t track = g->track, size = g->size;
+        if (index)
+        {
+            if (UNLIKELY((group & (TG_ANCHOR - 1)) == 0))
+            {
+                trackGroups.anchors[group / TG_ANCHOR] = (TrackAnchor){off, ix - m->index};
+                last = 0;
+            }
+            const int32_t d = (int32_t)track - (int32_t)last;
+            const uint32_t zig = ((uint32_t)d << 1) ^ (uint32_t)(d >> 31);
+            if (LIKELY((zig < 15) & (size - 1 < 15))) *ix++ = (uint8_t)(zig << 4 | (size - 1)); // one byte, nearly always
+            else ix = pair_put(ix, zig, size - 1);
+            last = track;
+        }
+        const uint8_t* from = events[track];
+        events[track] = from + size;
+        if (UNLIKELY(off + size > paint)) paint = bar_place(off, size, (int)((index ? (track & 15) << 4 : 0) | (from[0] & 15)));
+        if (size <= 16 && m->end - off >= 16) memcpy(ev + off, from, 16); // nearly all of them. the next group is written over what is too much
+        else memcpy(ev + off, from, size);
+        off += size;
+        #ifdef ZSTD_EVENTS
+        if (UNLIKELY(off >= m->evEnd))
+        {
+            m->off = off;
+            out_flush(m);
+            ev = m->ev;
+        }
+        #endif
+    }
+    if (index) m->indexN = ix - m->index;
+    m->off = off;
+    m->paint = paint;
+    m->group = group;
+    m->track = last;
 }
 
 // gives the memory of data up to upto back, from where the last call for it got to
@@ -1238,7 +1308,6 @@ static int tick_set(TickSet* s, const TrackScan* ts, int32_t tracks, int64_t gro
 // at: where every track is at the start of the chunk, and stride further at the end of it. ranks: the ticks of the chunk
 static void merge_chunk(MergeOut* m, const TrackScan* ts, int32_t tracks, const TrackPos* at, int64_t stride, int64_t groups, const TickSet* s, int64_t rank, int64_t rankEnd, int64_t firstTick)
 {
-    typedef struct { uint16_t track, size; } Group;
     uint32_t* first = calloc((size_t)(rankEnd - rank) + 2, sizeof(uint32_t)); // of every tick, one further while they are counted and placed
     uint32_t* where = malloc((size_t)groups * sizeof(uint32_t) + 1);          // the tick of every group, in the order of the tracks
     Group* found = malloc((size_t)groups * sizeof(Group) + 1);
@@ -1267,12 +1336,8 @@ static void merge_chunk(MergeOut* m, const TrackScan* ts, int32_t tracks, const 
         while (!left) left = s->bits[++word];
         out_tick(m, (word << 6) + __builtin_ctzll(left));
         left &= left - 1;
-        for (; i < first[r + 1]; i++)
-        {
-            const Group g = sorted[i];
-            out_group(m, g.track, g.size, events[g.track]);
-            events[g.track] += g.size;
-        }
+        out_groups(m, sorted + i, sorted + first[r + 1], events);
+        i = first[r + 1];
     }
     out_count(m);
     #ifdef ZSTD_EVENTS
@@ -1643,6 +1708,7 @@ int LoadMIDI(const char* filepath)
     keepIndex = trackcolors;
     start = get_time();
     loading.mergeStart = start;
+    mergedNotes = 0;
     __atomic_store_n(&loading.stage, LOADING_MERGE, __ATOMIC_RELEASE);
     merge_tracks(scans, trackAmount);
     Tables_Share();

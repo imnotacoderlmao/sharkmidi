@@ -22,6 +22,7 @@ void Synth_Stop(void);                                  // the midi can be freed
 int Synth_Position(unsigned play, double* tick);        // what is heard right now. 0: nothing of it yet, 1: it stands still, 2: it moves
 
 void Synth_Reset(void);                                 // drops all voices
+int Synth_ToggleFullVelocity(void);                     // until the settings are read again. returns whether it is on now
 int Synth_SetLayers(int layers);                        // voices per key, returns what it is now
 int Synth_Layers(void);
 int Synth_Voices(void);                                 // stamped notes count as well
@@ -42,6 +43,7 @@ static inline void Synth_Pause(int paused) { (void)paused; }
 static inline void Synth_Stop(void) {}
 static inline int Synth_Position(unsigned play, double* tick) { (void)play; (void)tick; return 0; }
 static inline void Synth_Reset(void) {}
+static inline int Synth_ToggleFullVelocity(void) { return 0; }
 static inline int Synth_SetLayers(int layers) { return layers; }
 static inline int Synth_Layers(void) { return 0; }
 static inline int Synth_Voices(void) { return 0; }

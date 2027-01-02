@@ -307,32 +307,42 @@ static void print_lines(const char* p) // with the lock. into what scrolls by
 }
 
 // ---- drawing ------------------------------------------------------------------------------------------------------------
+// the color of one of `halves` equal parts of the bar, -1: mostly not done
+static int bar_color(int c, int halves)
+{
+    const int from = (int)((int64_t)barCount * c / halves), to = (int)((int64_t)barCount * (c + 1) / halves);
+    int color = -1, done = 0, n = 0;
+    for (int i = from; i < to || i == from; i++, n++)
+    {
+        const int piece = __atomic_load_n(&bar[i], __ATOMIC_RELAXED);
+        if (!piece) continue;
+        if (!done++) color = piece - 1;
+    }
+    return done * 2 < n ? -1 : color;
+}
+
+// layer: 38 the text color, 48 the one behind it
+static void set_color(Text* t, int layer, int color)
+{
+    char s[32];
+    const uint8_t* rgb = color < 0 ? NULL : barColors[color];
+    if (!rgb) snprintf(s, sizeof(s), "\x1b[%d;5;236m", layer);
+    else if (trueColors) snprintf(s, sizeof(s), "\x1b[%d;2;%d;%d;%dm", layer, rgb[0], rgb[1], rgb[2]);
+    else snprintf(s, sizeof(s), "\x1b[%d;5;%dm", layer, 16 + (rgb[0] * 5 + 127) / 255 * 36 + (rgb[1] * 5 + 127) / 255 * 6 + (rgb[2] * 5 + 127) / 255);
+    text_puts(t, s);
+}
+
+// two parts per cell: the left half block is the left one, what is behind it the right one
 static void draw_bar(Text* t, int columns)
 {
-    int shown = -2;
+    int fg = -2, bg = -2; // what is set
     for (int c = 0; c < columns; c++)
     {
-        const int from = (int)((int64_t)barCount * c / columns), to = (int)((int64_t)barCount * (c + 1) / columns);
-        int color = -1, done = 0, n = 0;
-        for (int i = from; i < to || i == from; i++, n++)
-        {
-            const int piece = __atomic_load_n(&bar[i], __ATOMIC_RELAXED);
-            if (!piece) continue;
-            if (!done++) color = piece - 1;
-        }
-        if (done * 2 < n) color = -1;
-        if (!colors) { text_puts(t, color < 0 ? "-" : "#"); continue; }
-        if (color != shown)
-        {
-            char s[32];
-            const uint8_t* rgb = color < 0 ? NULL : barColors[color];
-            if (!rgb) snprintf(s, sizeof(s), "\x1b[48;5;236m");
-            else if (trueColors) snprintf(s, sizeof(s), "\x1b[48;2;%d;%d;%dm", rgb[0], rgb[1], rgb[2]);
-            else snprintf(s, sizeof(s), "\x1b[48;5;%dm", 16 + (rgb[0] * 5 + 127) / 255 * 36 + (rgb[1] * 5 + 127) / 255 * 6 + (rgb[2] * 5 + 127) / 255);
-            text_puts(t, s);
-            shown = color;
-        }
-        text_puts(t, " ");
+        if (!colors) { text_puts(t, bar_color(c, columns) < 0 ? "-" : "#"); continue; }
+        const int left = bar_color(c * 2, columns * 2), right = bar_color(c * 2 + 1, columns * 2);
+        if (right != bg) set_color(t, 48, bg = right);
+        if (left != right && left != fg) set_color(t, 38, fg = left);
+        text_puts(t, left == right ? " " : "\xe2\x96\x8c"); // U+258C
     }
 }
 

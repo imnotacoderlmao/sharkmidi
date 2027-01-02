@@ -13,6 +13,7 @@ static struct
     int stamps, adaptive;           // see stamp.h and spikes.h
     int aggressiveConvolution;      // see stamp.h
     int linearCoalesce;             // see audio_midi.h
+    int fullVelocity;
     int governor;                   // see layersForLoad
     int limit;                      // see limit.h and feed.h. sharkmidi's, the library gets what is sent to it
     int buffer;                     // milliseconds, 0: not set
@@ -54,6 +55,9 @@ static const struct { const char *name, *text; } settingLines[] =
     { "linear_coalesce",
       "# notes of a key that start at the same instant are as loud as if each had a voice of its own. much louder in dense parts, the limiter works harder. true or false\n"
       "#linear_coalesce = false\n" },
+    { "full_velocity",
+      "# every note is played at velocity 127, whatever the midi says. true or false\n"
+      "#full_velocity = false\n" },
     { "adaptive",
       "# single frequencies that get far too loud (notes repeated hundreds of times a second) are turned down by themselves, not the whole mix with them. 1 or 0\n"
       "#adaptive = 0\n" },
@@ -148,6 +152,7 @@ static int read_settings(const char* path, unsigned* missing, int* openEnd)
         else if (!strcmp(name, "adaptive")) settings.adaptive = atoi(value) != 0;
         else if (!strcmp(name, "aggressive_convolution")) settings.aggressiveConvolution = !strcmp(value, "true") || atoi(value) != 0;
         else if (!strcmp(name, "linear_coalesce")) settings.linearCoalesce = !strcmp(value, "true") || atoi(value) != 0;
+        else if (!strcmp(name, "full_velocity")) settings.fullVelocity = !strcmp(value, "true") || atoi(value) != 0;
         else if (!strcmp(name, "governor")) settings.governor = atoi(value) != 0;
         else if (!strcmp(name, "limit")) settings.limit = atoi(value);
         else if (!strcmp(name, "volume")) settings.volume = (float)atof(value);
@@ -200,6 +205,7 @@ static int settings_load(char* path, size_t size, int* usual)
     settings.adaptive = 0;
     settings.aggressiveConvolution = 1;
     settings.linearCoalesce = 0;
+    settings.fullVelocity = 0;
     settings.governor = 0;
     settings.limit = 2;
     settings.volume = 1.f;
@@ -234,6 +240,7 @@ static void settings_switches(void) // the ones that can change while it plays
     atomic_store(&linearCoalesce, settings.linearCoalesce);
     atomic_store(&spikesEnabled, settings.adaptive);
     atomic_store(&governorEnabled, settings.governor);
+    synthFullVelocity = settings.fullVelocity;
 }
 static float settings_volume(void) { return 0.7f * settings.volume; }                                  // for audioSettings.volume
 static int settings_frames(void) { return (settings.buffer * RATE / 1000 + BLOCK - 1) / BLOCK * BLOCK; } // for audioEngine.playTarget

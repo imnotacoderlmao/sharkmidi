@@ -5,6 +5,7 @@
 #define MIN(a, b) (((a) < (b)) ? (a) : (b))
 #define MAX(a, b) (((a) > (b)) ? (a) : (b))
 #define UNLIKELY(x) __builtin_expect(!!(x), 0)
+#define LIKELY(x) __builtin_expect(!!(x), 1)
 #define onesixtyh 0.016666666
 
 // only the thread entry signature and spawn call differ per platform, the bodies above are shared
